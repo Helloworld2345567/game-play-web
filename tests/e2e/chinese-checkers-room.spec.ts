@@ -6,6 +6,7 @@ import {
   type Page,
 } from "@playwright/test";
 import { leaveRoomIfPresent } from "./room-cleanup";
+import { selectPickerOption } from "./launch-picker";
 
 async function setDisplayName(page: Page, displayName: string): Promise<void> {
   const input = page.getByLabel("你的昵称");
@@ -105,7 +106,7 @@ test.describe("Chinese Checkers multiplayer rooms", () => {
           name: "跳棋，选择联机人数",
         }).click();
         const picker = creator.getByRole("dialog", { name: "跳棋" });
-        await picker.getByText(`${playerCount} 人`, { exact: true }).click();
+        await selectPickerOption(picker, `${playerCount} 人`);
         await picker.getByRole("button", {
           name: `创建 ${playerCount} 人联机房间`,
         }).click();

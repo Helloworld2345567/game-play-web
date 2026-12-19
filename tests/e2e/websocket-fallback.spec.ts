@@ -1,5 +1,6 @@
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { leaveRoom, leaveRoomIfPresent } from "./room-cleanup";
+import { selectPickerOption } from "./launch-picker";
 
 async function blockWebSockets(page: Page): Promise<() => number> {
   let attempts = 0;
@@ -427,8 +428,8 @@ test("drains queued concurrent HTTP actions before promoting a recovery socket",
     await creator.goto("/");
     await creator.getByRole("button", { name: "扫雷，选择玩法和难度" }).click();
     const picker = creator.getByRole("dialog", { name: "扫雷" });
-    await picker.getByRole("radio", { name: /双人竞速/u }).check();
-    await picker.getByRole("radio", { name: "小型", exact: true }).check();
+    await selectPickerOption(picker, "双人竞速");
+    await selectPickerOption(picker, "小型");
     await picker.getByRole("button", { name: "创建竞速房间" }).click();
     await expect(creator.locator(".connection-pill")).toHaveText("兼容连接");
     await invitee.goto(creator.url());
