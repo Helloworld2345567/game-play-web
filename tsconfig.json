@@ -20,7 +20,7 @@
     "types": [
       "vitest/globals",
       "@cloudflare/workers-types",
-      "@cloudflare/vitest-pool-workers/types"
+      "@cloudflare/vitest-plugin/types"
     ]
   },
   "include": ["src", "tests", "rust-server/rules.ts", "*.ts"]

@@ -35,7 +35,7 @@ class MessageInbox {
     predicate(message: JsonMessage): boolean;
     resolve(message: JsonMessage): void;
     reject(error: Error): void;
-    timeout: number;
+    timeout: ReturnType<typeof setTimeout>;
   }> = [];
 
   constructor(socket: WebSocket) {
