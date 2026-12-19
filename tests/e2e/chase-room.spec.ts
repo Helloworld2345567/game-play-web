@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import { leaveRoomIfPresent } from "./room-cleanup";
+import { selectPickerOption } from "./launch-picker";
 
 async function setDisplayName(page: Page, displayName: string): Promise<void> {
   const input = page.getByLabel("你的昵称");
@@ -49,7 +50,7 @@ test("two players capture, switch chase difficulty, then swap roles in a rematch
     await expect(picker).toBeVisible();
     await expect(picker).not.toContainText("最优");
     await expect(picker).toContainText("双方每次沿线走一步");
-    await picker.getByRole("radio", { name: /^简单/u }).check();
+    await selectPickerOption(picker, "简单");
     await picker.getByRole("button", { name: "创建追逃房间" }).click();
     await expect(creator).toHaveURL(/\/r\/[A-Za-z0-9_-]{16}$/u);
     const inviteUrl = creator.url();

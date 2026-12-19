@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { leaveRoom, leaveRoomIfPresent } from "./room-cleanup";
+import { selectPickerOption } from "./launch-picker";
 
 async function setDisplayName(page: Page, displayName: string): Promise<void> {
   const input = page.getByLabel("你的昵称");
@@ -94,8 +95,8 @@ test("two players race on identical independent minefields, then rematch", async
     }).click();
     const picker = creator.getByRole("dialog", { name: "扫雷" });
     await expect(picker).toBeVisible();
-    await picker.getByRole("radio", { name: /双人竞速/u }).check();
-    await picker.getByRole("radio", { name: "中型", exact: true }).check();
+    await selectPickerOption(picker, "双人竞速");
+    await selectPickerOption(picker, "中型");
     await picker.getByRole("button", { name: "创建竞速房间" }).click();
     await expect(creator).toHaveURL(/\/r\/[A-Za-z0-9_-]{16}$/u);
     const inviteUrl = creator.url();
