@@ -308,3 +308,44 @@ describe("HttpPollingTransport", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+describe("streaming HTTPS", () => {
+  it("bounds a stream that delivers a first event then stops, including cancellation", async () => {
+    vi.useFakeTimers();
+    const cancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"heartbeat"}\n\n'));
+      }, cancel,
+    });
+    const onEvent = vi.fn();
+    const transport = new HttpPollingTransport({
+      roomId: "room-1", connectionId: "connection-1", ensureSession: async () => undefined,
+      fetchImpl: vi.fn(async () => new Response(stream, { headers: { "Content-Type": "text/event-stream" } })),
+    });
+    const read = transport.request("sync", undefined, { mode: "sse", onEvent }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: "heartbeat" });
+    expect(await read).toMatchObject({ name: "TimeoutError" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("parses fragmented UTF-8 frames and requests renewal only on a complete renew event", async () => {
+    const sample = { type: "snapshot", v: 1, roomId: "房间", gameType: "test", ruleSetId: "test",
+      revision: 2, round: 1, seats: {}, position: null };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const frames = new TextEncoder().encode(`data: ${JSON.stringify(sample)}\n\ndata: {"type":"renew"}\n\n`);
+        for (const byte of frames) controller.enqueue(new Uint8Array([byte]));
+      },
+    });
+    const onEvent = vi.fn();
+    const transport = new HttpPollingTransport({
+      roomId: "room-1", connectionId: "connection-1", ensureSession: async () => undefined,
+      fetchImpl: vi.fn(async () => new Response(stream, { headers: { "Content-Type": "text/event-stream" } })),
+    });
+    await expect(transport.request("sync", undefined, { mode: "sse", onEvent })).resolves.toEqual({ type: "heartbeat" });
+    expect(onEvent).toHaveBeenCalledExactlyOnceWith(sample);
+  });
+});

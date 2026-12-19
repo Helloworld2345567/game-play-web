@@ -1,3 +1,4 @@
+import { applyDelta, DELTA_VERSION } from "../../shared/room-sync";
 import {
   PROTOCOL_VERSION,
   type LeftMessage,
@@ -14,6 +15,9 @@ export interface HttpRequestBodyOptions {
   connectionId: string;
   command?: RoomCommand;
   sinceSnapshotRevision?: number;
+  waitMs?: number;
+  delta?: boolean;
+  base?: string;
 }
 
 export interface WebSocketMessage {
@@ -30,6 +34,8 @@ export class HttpStatusError extends Error {
     this.name = "HttpStatusError";
   }
 }
+
+export class DeltaGapError extends Error {}
 
 export class HttpProtocolError extends Error {
   constructor() {
@@ -99,6 +105,13 @@ export class RoomProtocol {
     return null;
   }
 
+  decodeUpdate(value: unknown, base: RoomSnapshot | null): RoomProtocolMessage | null {
+    if (!isRecord(value) || value.type !== "delta") return this.parseServerMessage(value);
+    const snapshot = this.parseServerMessage(applyDelta(base, value));
+    if (!snapshot) throw new DeltaGapError();
+    return snapshot;
+  }
+
   parseWebSocketMessage(data: unknown): WebSocketMessage | null {
     if (data === "pong") return { kind: "pong" };
     let raw: unknown;
@@ -130,10 +143,18 @@ export class RoomProtocol {
       connectionId: string;
       command?: RoomCommand;
       sinceSnapshotRevision?: number;
+      waitMs?: number;
+      delta?: number;
+      base?: string;
     } = {
       v: PROTOCOL_VERSION,
       connectionId: options.connectionId,
     };
+    if (options.delta && operation !== "leave") {
+      body.delta = DELTA_VERSION;
+      body.base = options.base;
+    }
+    if (operation === "sync" && options.waitMs) body.waitMs = options.waitMs;
     if (operation === "sync" && options.sinceSnapshotRevision !== undefined) {
       body.sinceSnapshotRevision = options.sinceSnapshotRevision;
     }

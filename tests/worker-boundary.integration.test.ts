@@ -798,7 +798,7 @@ describe("Worker request boundary", () => {
     const origin = "http://localhost:5173";
     const statuses: number[] = [];
 
-    for (let index = 0; index < 6; index += 1) {
+    for (let index = 0; index < 12; index += 1) {
       const session = await app.default.fetch(
         apiRequest(origin, "/api/session", { method: "POST" }),
       );
@@ -822,7 +822,8 @@ describe("Worker request boundary", () => {
       statuses.push(response.status);
     }
 
-    expect(statuses).toEqual([201, 201, 201, 201, 201, 429]);
+    expect(statuses.slice(0, 10)).toEqual(Array(10).fill(201));
+    expect(statuses.slice(10)).toEqual([409, 409]);
     const limited = await app.default.fetch(
       apiRequest(origin, "/api/rooms", {
         method: "POST",
@@ -985,7 +986,7 @@ describe("Worker request boundary", () => {
       // workerd pool can contend with other integration files on local/CI
       // runners, so this stress case has a wider timeout than ordinary tests.
       const responses = await Promise.all(
-        Array.from({ length: 241 }, () =>
+        Array.from({ length: 61 }, () =>
           app.default.fetch(
             apiRequest(origin, `/api/rooms/${roomId}/sync`, {
               method: "POST",
@@ -1002,26 +1003,28 @@ describe("Worker request boundary", () => {
 
       const rejected = responses.filter((response) => response.status === 415);
       const limited = responses.filter((response) => response.status === 429);
-      expect(rejected).toHaveLength(240);
+      expect(rejected).toHaveLength(60);
       expect(limited).toHaveLength(1);
       expect(limited[0]?.headers.get("Retry-After")).toMatch(/^\d+$/u);
 
-      // The same edge bucket protects an unauthenticated flood before the
-      // request can reach the session-required branch.
-      const unauthenticated = await app.default.fetch(
-        apiRequest(origin, `/api/rooms/${roomId}/sync`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "text/plain",
-            "CF-Connecting-IP": clientIp,
-          },
-          body: "{}",
+      // Saturating one Guest's reads must not consume the action, leave,
+      // anonymous or neighboring Guest budget on the same NAT.
+      const neighbor = await app.default.fetch(apiRequest(origin, "/api/session", { method: "POST" }));
+      const second = neighbor.headers.get("Set-Cookie")!.split(";", 1)[0]!;
+      const attempt = (action: string, identity: string) => app.default.fetch(
+        apiRequest(origin, `/api/rooms/${roomId}/${action}`, {
+          method: "POST", body: "{}",
+          headers: { "Content-Type": "text/plain", "CF-Connecting-IP": clientIp, Cookie: identity },
         }),
       );
-      expect(unauthenticated.status).toBe(429);
-      await expect(unauthenticated.json()).resolves.toEqual({
-        error: "request.rate_limited",
-      });
+      expect((await attempt("sync", second)).status).toBe(415);
+      expect((await attempt("command", cookie!)).status).toBe(415);
+      expect((await attempt("leave", cookie!)).status).toBe(415);
+      expect((await attempt("events", cookie!)).status).toBe(429);
+      expect((await attempt("sync", "")).status).toBe(401);
+      const anonymous = await Promise.all(Array.from({ length: 40 }, () => attempt("events", "")));
+      expect(anonymous.filter(r => r.status === 429)).toHaveLength(1);
+      expect((await attempt("events", second)).status).toBe(415);
     } finally {
       clock.mockRestore();
     }

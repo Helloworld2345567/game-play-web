@@ -148,7 +148,8 @@ function usePlatformStats(displayName: string): PlatformStats | null {
           refreshAgain = false;
           void refresh();
         } else {
-          refreshTimer = window.setTimeout(() => void refresh(), 10_000);
+          // Leave room for a full retry budget within the 45s presence lease.
+          refreshTimer = window.setTimeout(() => void refresh(), 20_000);
         }
       }
     };
@@ -660,17 +661,19 @@ function RoomPage({
     <main class="room-page">
       <nav class="topbar room-topbar">
         <Brand />
-        <span
-          class={`connection-pill phase-${client.phase}`}
-          title={
-            client.transport === "http"
-              ? "实时连接暂不可用，已通过 HTTPS 连接"
-              : undefined
-          }
-        >
-          <span aria-hidden="true" />
-          {phaseText(client.phase, client.transport)}
-        </span>
+        <div class="connection-info">
+          {client.phase === "online" && (
+            <span class="connection-detail" title="最近的应用层往返耗时，包含服务端处理">
+              {{ websocket: "WebSocket", sse: "HTTPS · SSE", "long-poll": "HTTPS · 长轮询",
+                "short-poll": "HTTPS · 短轮询" }[client.mode]}
+              {client.latencyMs !== null && ` · ${client.latencyMs} ms`}
+            </span>
+          )}
+          <span class={`connection-pill phase-${client.phase}`}>
+            <span aria-hidden="true" />
+            {phaseText(client.phase, client.transport)}
+          </span>
+        </div>
         <div class="topbar-actions">
           <ProfileMenu
             displayName={displayName}

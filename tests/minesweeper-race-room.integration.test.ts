@@ -410,6 +410,45 @@ afterEach(async () => {
 });
 
 describe("Minesweeper race through GameRoom", () => {
+  it("isolates private flag deltas by viewer and rejects a borrowed projection base", async () => {
+    const { stub } = await startRace("race-deltas");
+    const viewers = ["guest-race-a", "guest-race-b", "guest-race-spectator"];
+    const peers = await Promise.all(viewers.map(async guest => {
+      const body = { v: 1, connectionId: crypto.randomUUID(), delta: 1 };
+      const { message } = await postRoomHttp(stub, "sync", guest, body);
+      return { guest, body, message };
+    }));
+    // Read all three bases at the same public revision.
+    for (const peer of peers) {
+      peer.message = (await postRoomHttp(stub, "sync", peer.guest, peer.body)).message;
+    }
+    const owner = peers[0]!;
+    const index = findHiddenSafeNumbers((await readRaceData(stub)).data, 1)[0]!;
+    const action = raceCommand(3, "private-flag", 2, { type: "set_flag", flagged: true, ...point(index) });
+    const mine = await postRoomHttp(stub, "command", owner.guest, {
+      ...owner.body, base: owner.message.viewId, command: action,
+    });
+    expect(mine.message).toMatchObject({ type: "delta", receipts: { append: [{ actionId: "private-flag" }] } });
+    expect(JSON.stringify(mine.message)).toContain("flags");
+    for (const { guest, body, message } of peers.slice(1)) {
+      const update = await postRoomHttp(stub, "sync", guest, {
+        ...body, sinceSnapshotRevision: message.snapshotRevision, base: message.viewId,
+      });
+      expect(update.message).toMatchObject({ type: "delta", base: message.viewId, revision: 4 });
+      expect(JSON.stringify(update.message)).not.toMatch(/flag|seed|mine|field|private-flag/u);
+      const reset = await postRoomHttp(stub, "sync", guest, {
+        ...body, sinceSnapshotRevision: message.snapshotRevision, base: owner.message.viewId,
+      });
+      expect(reset.message.type).toBe("snapshot");
+      expect(publicData(reset.message).flags).toEqual([]);
+      expectNoRaceSecrets(reset.message);
+      expect(JSON.stringify(reset.message)).not.toContain("private-flag");
+    }
+    const duplicate = await postRoomHttp(stub, "command", owner.guest, { ...owner.body, command: action });
+    expect(duplicate.message).toMatchObject({ type: "snapshot", revision: 4 });
+    expect(publicData(duplicate.message).flags).toEqual([index]);
+  });
+
   it("accepts stale-base actions on independent boards and keeps projections private", async () => {
     const started = await startRace("race-independent");
     const initial = await readRaceData(started.stub);

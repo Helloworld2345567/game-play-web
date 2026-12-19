@@ -15,6 +15,8 @@ import {
   admitRoomActivity,
   type RoomActivityTransport,
 } from "./room-runtime/activity-admission";
+import { HttpSubscriptions, type PendingPoll } from "./room-runtime/http-subscriptions";
+import { createDelta, DELTA_VERSION, LONG_POLL_MS, type RoomDelta } from "./shared/room-sync";
 import { RoomRuntime } from "./room-runtime/room-runtime";
 import { projectRoomSnapshot } from "./room-runtime/snapshot-projector";
 import {
@@ -44,6 +46,7 @@ interface SocketAttachment {
   seat: PlatformSeatId | null;
   /** Per-browser-connection clientSeq namespace; absent only in old state. */
   actionScope?: string;
+  delta?: boolean;
   tokens: number;
   lastRefillAt: number;
   leaving?: boolean;
@@ -65,6 +68,9 @@ interface HttpConnectionEnvelope {
   v: typeof PROTOCOL_VERSION;
   connectionId: string;
   sinceSnapshotRevision?: number;
+  waitMs?: number;
+  delta?: number;
+  base?: string;
 }
 
 interface HttpCommandEnvelope extends HttpConnectionEnvelope {
@@ -77,6 +83,7 @@ interface HttpLease {
   lastSeenAt: number;
   expiresAt: number;
   lastPersistedAt?: number;
+  extended?: boolean;
 }
 
 type HttpLeases = Record<string, HttpLease>;
@@ -132,6 +139,10 @@ const CAPACITY_RECONCILE_MS = 60_000;
 const CAPACITY_RELEASE_RETRY_MS = 10_000;
 const HTTP_LEASE_MS = 15_000;
 const HTTP_LEASE_PERSIST_INTERVAL_MS = 5_000;
+// Persisted lease still covers a 24s stream plus 8s reconnect budget
+// even when the last checkpoint is almost ten seconds old.
+const EXTENDED_LEASE_MS = 42_000;
+const EXTENDED_CHECKPOINT_MS = 10_000;
 const MAX_CONNECTIONS_PER_GUEST = 4;
 const MAX_CONNECTIONS_PER_ROOM = 16;
 const MAX_SPECTATOR_CONNECTIONS_PER_ROOM = 8;
@@ -206,6 +217,9 @@ function isHttpConnectionEnvelope(
     envelope.v === PROTOCOL_VERSION &&
     typeof envelope.connectionId === "string" &&
     CONNECTION_ID_PATTERN.test(envelope.connectionId) &&
+    (envelope.waitMs === undefined || (typeof envelope.waitMs === "number" &&
+      Number.isSafeInteger(envelope.waitMs) && envelope.waitMs > 0 && envelope.waitMs <= LONG_POLL_MS)) &&
+    (envelope.base === undefined || (typeof envelope.base === "string" && envelope.base.length <= 64)) &&
     (envelope.sinceSnapshotRevision === undefined ||
       (Number.isSafeInteger(envelope.sinceSnapshotRevision) &&
         (envelope.sinceSnapshotRevision as number) >= 0))
@@ -236,7 +250,11 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
   private discarding = false;
   private roomEventTail: Promise<void> = Promise.resolve();
   private readonly runtime: RoomRuntime;
-  private readonly snapshotCache = new Map<string, RoomSnapshot>();
+  private snapshotCache = new Map<string, RoomSnapshot>();
+  private previousViews = new Map<string, RoomSnapshot>();
+  private readonly deltas = new Map<string, RoomDelta | RoomSnapshot>();
+  private readonly socketViews = new WeakMap<WebSocket, string>();
+  private readonly subscriptions = new HttpSubscriptions();
 
   constructor(ctx: DurableObjectState, env: GameRoomEnv) {
     super(ctx, env);
@@ -297,10 +315,11 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
   }
 
   async fetch(request: Request): Promise<Response> {
-    return this.withRoomEventLock(() => this.handleFetch(request));
+    const result = await this.withRoomEventLock(() => this.handleFetch(request));
+    return "pending" in result ? result.pending : result;
   }
 
-  private async handleFetch(request: Request): Promise<Response> {
+  private async handleFetch(request: Request): Promise<Response | PendingPoll> {
     const url = new URL(request.url);
     const guestId = request.headers.get(INTERNAL_GUEST_HEADER);
     if (!validGuestId(guestId)) {
@@ -314,8 +333,8 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     if (url.pathname === "/websocket") {
       return this.handleWebSocket(request, guestId, displayName);
     }
-    if (url.pathname === "/sync" && request.method === "POST") {
-      return this.handleHttpSync(request, guestId, displayName);
+    if ((url.pathname === "/sync" || url.pathname === "/events") && request.method === "POST") {
+      return this.handleHttpSync(request, guestId, displayName, url.pathname === "/events");
     }
     if (url.pathname === "/command" && request.method === "POST") {
       return this.handleHttpCommand(request, guestId);
@@ -330,7 +349,8 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     request: Request,
     guestId: string,
     displayName: string,
-  ): Promise<Response> {
+    stream: boolean,
+  ): Promise<Response | PendingPoll> {
     const value = await this.readHttpJson(request);
     if (!isHttpConnectionEnvelope(value)) {
       return this.httpError("protocol.invalid_message");
@@ -388,21 +408,14 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       }
       const admittedRoom = joined.ok ? joined.room : room;
       const prospectiveSeat = getGuestSeat(admittedRoom, guestId);
-      const connectionCounts = this.connectionCounts(guestId, now);
-      if (
-        connectionCounts.total >= MAX_CONNECTIONS_PER_ROOM ||
-        connectionCounts.guest >= MAX_CONNECTIONS_PER_GUEST ||
-        (prospectiveSeat === null
-          ? connectionCounts.spectators >=
-            MAX_SPECTATOR_CONNECTIONS_PER_ROOM
-          : connectionCounts.players >= MAX_PLAYER_CONNECTIONS_PER_ROOM)
-      ) {
+      const switching = this.hasSocketScope(guestId, value.connectionId);
+      if (!switching && this.atConnectionLimit(guestId, now, prospectiveSeat)) {
         if (prunedExpiredLeases.changed) await this.persistHttpLeases();
         return this.httpError("room.too_many_connections");
       }
       room = admittedRoom;
       if (joined.ok) {
-        if (joined.changed) {
+        if (joined.changed && !(switching && joined.broadcast === false)) {
           const advanceSnapshotRevision = joined.broadcast !== false;
           await this.persist(room, advanceSnapshotRevision);
           snapshotAlreadyAdvanced = advanceSnapshotRevision;
@@ -414,19 +427,16 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
 
     snapshotChanged =
       (await this.upsertDisplayName(guestId, displayName)) || snapshotChanged;
-    const shouldPersistLease =
-      existing === undefined ||
+    const extended = stream || value.waitMs !== undefined || value.delta === DELTA_VERSION;
+    const shouldPersistLease = existing === undefined || extended !== !!existing.extended ||
       now - (existing.lastPersistedAt ?? existing.lastSeenAt) >=
-        HTTP_LEASE_PERSIST_INTERVAL_MS;
+        (extended ? EXTENDED_CHECKPOINT_MS : HTTP_LEASE_PERSIST_INTERVAL_MS);
     this.httpLeases[value.connectionId] = {
-      guestId,
-      seat,
-      lastSeenAt: now,
-      expiresAt: now + HTTP_LEASE_MS,
-      lastPersistedAt: shouldPersistLease
-        ? now
-        : existing?.lastPersistedAt,
+      guestId, seat, extended, lastSeenAt: now,
+      expiresAt: now + (extended ? EXTENDED_LEASE_MS : HTTP_LEASE_MS),
+      lastPersistedAt: shouldPersistLease ? now : existing.lastPersistedAt,
     };
+    this.subscriptions.close(value.connectionId, guestId);
     if (shouldPersistLease || prunedExpiredLeases.changed) {
       await this.persistHttpLeases();
       if (seat === null) {
@@ -440,15 +450,29 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       if (!snapshotAlreadyAdvanced) await this.markSnapshotChanged();
       this.broadcastSnapshots();
     }
-    const snapshotHeaders = {
-      "X-Snapshot-Revision": String(this.snapshotRevision),
-    };
-    if (value.sinceSnapshotRevision === this.snapshotRevision) {
-      return new Response(null, { status: 204, headers: snapshotHeaders });
+    const delta = value.delta === DELTA_VERSION;
+    const base = delta && value.sinceSnapshotRevision !== undefined &&
+      (value.sinceSnapshotRevision === this.snapshotRevision ||
+        value.sinceSnapshotRevision === this.snapshotRevision - 1) ? value.base : undefined;
+    const unchanged = value.sinceSnapshotRevision === this.snapshotRevision &&
+      (value.delta === undefined || (delta && base !== undefined &&
+        this.snapshotCache.get(guestId)?.viewId === base));
+    if (stream) {
+      return this.subscriptions.stream(value.connectionId, guestId, base,
+        unchanged ? null : this.updateFor(guestId, delta, base), request.signal);
     }
-    return Response.json(this.snapshotFor(guestId), {
-      headers: snapshotHeaders,
-    });
+    const headers = {
+      "X-Snapshot-Revision": String(this.snapshotRevision),
+      ...(value.waitMs ? { "X-Room-Poll": "1" } : {}),
+    };
+    if (unchanged) {
+      if (value.waitMs) {
+        return this.subscriptions.poll(value.connectionId, guestId, base,
+          this.snapshotRevision, value.waitMs, request.signal);
+      }
+      return new Response(null, { status: 204, headers });
+    }
+    return Response.json(this.updateFor(guestId, delta, base), { headers });
   }
 
   private async handleHttpCommand(
@@ -508,11 +532,11 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     );
     const shouldPersistLease =
       now - (lease.lastPersistedAt ?? lease.lastSeenAt) >=
-      HTTP_LEASE_PERSIST_INTERVAL_MS;
+      (lease.extended ? EXTENDED_CHECKPOINT_MS : HTTP_LEASE_PERSIST_INTERVAL_MS);
     this.httpLeases[value.connectionId] = {
       ...lease,
       lastSeenAt: now,
-      expiresAt: now + HTTP_LEASE_MS,
+      expiresAt: now + (lease.extended ? EXTENDED_LEASE_MS : HTTP_LEASE_MS),
       lastPersistedAt: shouldPersistLease
         ? now
         : lease.lastPersistedAt,
@@ -521,11 +545,11 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       tokens: replenished >= 1 ? replenished - 1 : replenished,
       lastRefillAt: now,
     };
-    if (shouldPersistLease) {
-      await this.ctx.storage.put(HTTP_LEASES_KEY, this.httpLeases);
-    }
-    await this.ctx.storage.put(HTTP_RATE_BUCKETS_KEY, this.httpRateBuckets);
-    await this.markOccupied();
+    await this.ctx.storage.put({
+      [HTTP_RATE_BUCKETS_KEY]: this.httpRateBuckets,
+      ...(shouldPersistLease ? { [HTTP_LEASES_KEY]: this.httpLeases } : {}),
+    });
+    if (shouldPersistLease) await this.markOccupied();
     if (replenished < 1) {
       return this.httpError("protocol.rate_limited", guestId, actionId);
     }
@@ -542,7 +566,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
         actionId,
       );
     }
-    return Response.json(this.snapshotFor(guestId));
+    return Response.json(this.updateFor(guestId, value.delta === DELTA_VERSION, value.base));
   }
 
   private async handleHttpLeave(
@@ -574,7 +598,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     // A pagehide beacon for a connection that never successfully synced must
     // be harmless. In particular, do not activate a provisional or legacy
     // Room merely because a cleanup request arrived first.
-    if (!ownsLease) {
+    if (!ownsLease && !this.hasSocketScope(guestId, value.connectionId)) {
       await this.closeHttpConnectionScope(guestId, value.connectionId, now);
       await this.scheduleNextAlarm(now);
       const acknowledgement: LeftMessage = {
@@ -596,7 +620,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
         );
       }
     }
-    const wasPlayer = lease.seat !== null;
+    const wasPlayer = getGuestSeat(this.room, guestId) !== null;
     const leaveAt = Date.now();
     const wasOnline = this.isGuestOnline(guestId, leaveAt);
     await this.closeHttpConnectionScope(
@@ -724,6 +748,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     // of a Guest; only the latter changes the public snapshot.
     const onlineBefore = this.onlineGuestIds(now, true);
     for (const connectionId of expiredConnectionIds) {
+      this.subscriptions.close(connectionId, this.httpLeases[connectionId]!.guestId, "room.connection_required");
       delete this.httpLeases[connectionId];
     }
     if (persist) await this.persistHttpLeases();
@@ -822,6 +847,15 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       this.httpLeases = nextHttpLeases;
     }
     this.httpLeaveTombstones = nextTombstones;
+    this.subscriptions.close(connectionId, guestId, "room.connection_required");
+    // A recovery probe can still be open when HTTPS Leave reaches the room.
+    for (const socket of this.liveSockets()) {
+      const attachment = socket.deserializeAttachment() as SocketAttachment;
+      if (attachment.guestId === guestId && attachment.actionScope === connectionId) {
+        socket.serializeAttachment({ ...attachment, leaving: true });
+        socket.close(1000, "left");
+      }
+    }
   }
 
   private async persistHttpLeases(): Promise<void> {
@@ -1029,21 +1063,17 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     }
     const admittedRoom = joined.ok ? joined.room : this.room;
     const prospectiveSeat = getGuestSeat(admittedRoom, guestId);
-    const connectionCounts = this.connectionCounts(guestId, now);
-    if (
-      connectionCounts.total >= MAX_CONNECTIONS_PER_ROOM ||
-      connectionCounts.guest >= MAX_CONNECTIONS_PER_GUEST ||
-      (prospectiveSeat === null
-        ? connectionCounts.spectators >= MAX_SPECTATOR_CONNECTIONS_PER_ROOM
-        : connectionCounts.players >= MAX_PLAYER_CONNECTIONS_PER_ROOM)
-    ) {
+    if (this.atConnectionLimit(guestId, now, prospectiveSeat, actionScope)) {
       return this.rejectedSocket("room.too_many_connections");
     }
     const displayNameChanged = await this.upsertDisplayName(
       guestId,
       displayName,
     );
-    const roomChanged = joined.ok && joined.changed;
+    // An in-place recovery probe already has an active HTTP lease. It
+    // must not rewrite a large room just to refresh join metadata.
+    const probing = this.httpLeases[actionScope]?.guestId === guestId;
+    const roomChanged = joined.ok && joined.changed && !(probing && joined.broadcast === false);
     const shouldAdvanceSnapshot = roomChanged && joined.broadcast !== false;
     if (roomChanged) {
       await this.persist(admittedRoom, shouldAdvanceSnapshot);
@@ -1058,6 +1088,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       guestId,
       seat,
       actionScope,
+      delta: websocketUrl.searchParams.get("delta") === String(DELTA_VERSION),
       tokens: RATE_CAPACITY,
       lastRefillAt: Date.now(),
     } satisfies SocketAttachment);
@@ -1073,7 +1104,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     ) {
       await this.markSnapshotChanged();
     }
-    server.send(JSON.stringify(this.snapshotFor(guestId)));
+    this.sendUpdate(server, server.deserializeAttachment() as SocketAttachment);
     if (
       shouldAdvanceSnapshot ||
       displayNameChanged ||
@@ -1252,7 +1283,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     }
 
     if (!decision.changed) {
-      socket.send(JSON.stringify(this.snapshotFor(attachment.guestId)));
+      this.sendUpdate(socket, attachment);
     }
   }
 
@@ -1382,6 +1413,9 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       this.displayNames = {};
       this.snapshotRevision = 0;
       this.snapshotCache.clear();
+      this.previousViews.clear();
+      this.deltas.clear();
+      this.subscriptions.retire();
       this.capacityLeaseId = null;
       this.capacityPhase = null;
       this.capacityProvisioningSince = null;
@@ -1494,11 +1528,12 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     const now = Date.now();
     const attachment =
       socket.deserializeAttachment() as SocketAttachment | null;
+    // Rejected handshakes never joined. Explicit Leave already accounted
+    // for the departing scope under the room event lock.
+    if (attachment === null || attachment.leaving) return;
     const displayNamesChanged =
       await this.pruneOfflineSpectatorDisplayNames(now);
-    const guestStillOnline =
-      attachment !== null &&
-      this.isGuestOnline(attachment.guestId, now, socket);
+    const guestStillOnline = this.isGuestOnline(attachment.guestId, now, socket);
     if (!guestStillOnline || displayNamesChanged) {
       await this.markSnapshotChanged();
       this.broadcastSnapshots();
@@ -1563,16 +1598,21 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       throw new Error("Room capacity lease is not active");
     }
     if (advanceSnapshotRevision) {
-      this.snapshotRevision += 1;
       await this.ctx.storage.put({
         [ROOM_STORAGE_KEY]: room,
-        [SNAPSHOT_REVISION_KEY]: this.snapshotRevision,
+        [SNAPSHOT_REVISION_KEY]: this.snapshotRevision + 1,
       });
+      this.advanceViews();
     } else {
       await this.ctx.storage.put(ROOM_STORAGE_KEY, room);
+      // A private rejection changes receipts without a public revision.
+      // A metadata-only join leaves the existing public bases intact.
+      if (room.actionJournal !== this.room?.actionJournal) {
+        this.snapshotCache.clear();
+        this.deltas.clear();
+      }
     }
     this.room = room;
-    this.snapshotCache.clear();
     await this.scheduleNextAlarm();
   }
 
@@ -1764,9 +1804,15 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
 
   private async markSnapshotChanged(): Promise<void> {
     if (this.room === null || this.discarding) return;
-    this.snapshotRevision += 1;
-    await this.ctx.storage.put(SNAPSHOT_REVISION_KEY, this.snapshotRevision);
-    this.snapshotCache.clear();
+    await this.ctx.storage.put(SNAPSHOT_REVISION_KEY, this.snapshotRevision + 1);
+    this.advanceViews();
+  }
+
+  private advanceViews(): void {
+    this.snapshotRevision++;
+    this.deltas.clear();
+    this.previousViews = this.snapshotCache;
+    this.snapshotCache = new Map();
   }
 
   private async pruneOfflineSpectatorDisplayNames(
@@ -1822,9 +1868,13 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     if (this.room === null || this.discarding) return;
     this.pruneExpiredHttpLeaveTombstones(now);
     const candidates = [this.room.expiresAt];
-    const leaseExpiries = this.activeHttpLeases(now).map(
-      (lease) => lease.expiresAt,
-    );
+    // Don't move the alarm on every command between lease checkpoints.
+    // If this earlier alarm fires, recheck the live lease before pruning.
+    const leaseExpiries = this.activeHttpLeases(now).map(lease => {
+      const persistedExpiry = (lease.lastPersistedAt ?? lease.lastSeenAt) +
+        (lease.extended ? EXTENDED_LEASE_MS : HTTP_LEASE_MS);
+      return persistedExpiry > now ? Math.min(lease.expiresAt, persistedExpiry) : lease.expiresAt;
+    });
     if (leaseExpiries.length > 0) {
       candidates.push(Math.min(...leaseExpiries));
     }
@@ -1945,34 +1995,34 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     );
   }
 
-  private connectionCounts(
+  private hasSocketScope(guestId: string, connectionId: string): boolean {
+    return this.liveSockets().some(socket => {
+      const attachment = socket.deserializeAttachment() as SocketAttachment;
+      return attachment.guestId === guestId && attachment.actionScope === connectionId;
+    });
+  }
+
+  private atConnectionLimit(
     guestId: string,
     now: number,
-  ): { total: number; guest: number; players: number; spectators: number } {
-    const sockets = this.liveSockets();
-    const httpLeases = this.activeHttpLeases(now);
-    return {
-      total: sockets.length + httpLeases.length,
-      guest:
-        sockets.filter((socket) => {
-          const attachment =
-            socket.deserializeAttachment() as SocketAttachment | null;
-          return attachment?.guestId === guestId;
-        }).length +
-        httpLeases.filter((lease) => lease.guestId === guestId).length,
-      players:
-        sockets.filter((socket) => {
-          const attachment =
-            socket.deserializeAttachment() as SocketAttachment | null;
-          return attachment?.seat !== null && attachment?.seat !== undefined;
-        }).length + httpLeases.filter((lease) => lease.seat !== null).length,
-      spectators:
-        sockets.filter((socket) => {
-          const attachment =
-            socket.deserializeAttachment() as SocketAttachment | null;
-          return attachment?.seat === null;
-        }).length + httpLeases.filter((lease) => lease.seat === null).length,
-    };
+    seat: PlatformSeatId | null,
+    probingScope?: string,
+  ): boolean {
+    // Count the lease and its replacement socket as one scope. Additional
+    // sockets still consume slots, even if they reuse a connection ID.
+    const sockets = this.liveSockets().map(socket => socket.deserializeAttachment() as SocketAttachment);
+    const connections: Array<Pick<HttpLease, "guestId" | "seat">> = [...sockets];
+    for (const [id, lease] of Object.entries(this.httpLeases)) {
+      if (lease.expiresAt <= now) continue;
+      if (sockets.some(s => s.guestId === lease.guestId && s.actionScope === id)) continue;
+      if (lease.guestId === guestId && id === probingScope) continue;
+      connections.push(lease);
+    }
+    return connections.length >= MAX_CONNECTIONS_PER_ROOM ||
+      connections.filter(c => c.guestId === guestId).length >= MAX_CONNECTIONS_PER_GUEST ||
+      (seat === null
+        ? connections.filter(c => c.seat === null).length >= MAX_SPECTATOR_CONNECTIONS_PER_ROOM
+        : connections.filter(c => c.seat !== null).length >= MAX_PLAYER_CONNECTIONS_PER_ROOM);
   }
 
   /** Whether this Guest is already visible as online to other room clients. */
@@ -2005,8 +2055,7 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
     if (rules === null) {
       throw new Error(`Stored Room has unknown rules: ${room.ruleSetId}`);
     }
-    const cacheKey = `${this.snapshotRevision}:${guestId}`;
-    const cached = this.snapshotCache.get(cacheKey);
+    const cached = this.snapshotCache.get(guestId);
     if (cached !== undefined) return cached;
     const onlineGuests = this.onlineGuestIds(Date.now());
     const snapshot = projectRoomSnapshot({
@@ -2017,8 +2066,34 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
       displayNames: this.displayNames,
       snapshotRevision: this.snapshotRevision,
     });
-    this.snapshotCache.set(cacheKey, snapshot);
+    snapshot.viewId = crypto.randomUUID();
+    // Failed command envelopes may request error projections even without a lease.
+    if (this.snapshotCache.size < MAX_CONNECTIONS_PER_ROOM || onlineGuests.has(guestId)) {
+      this.snapshotCache.set(guestId, snapshot);
+    }
     return snapshot;
+  }
+
+  private updateFor(guestId: string, delta: boolean, base?: string): RoomSnapshot | RoomDelta {
+    const next = this.snapshotFor(guestId);
+    if (!delta) {
+      const { viewId: _, ...legacy } = next;
+      return legacy;
+    }
+    const previous = this.previousViews.get(guestId);
+    if (!previous || previous.viewId !== base) return next;
+    // A POST and the matching stream/poll often have the same base.
+    const cached = this.deltas.get(guestId);
+    if (cached) return cached;
+    const update = createDelta(previous, next) ?? next;
+    this.deltas.set(guestId, update);
+    return update;
+  }
+
+  private sendUpdate(socket: WebSocket, attachment: SocketAttachment): void {
+    const update = this.updateFor(attachment.guestId, !!attachment.delta, this.socketViews.get(socket));
+    socket.send(JSON.stringify(update));
+    if (update.viewId) this.socketViews.set(socket, update.viewId);
   }
 
   private sendError(
@@ -2041,13 +2116,14 @@ export class GameRoom extends DurableObject<GameRoomEnv> {
 
   private broadcastSnapshots(except?: WebSocket): void {
     if (this.room === null) return;
+    this.subscriptions.publish((guestId, base) => this.updateFor(guestId, base !== undefined, base));
     for (const socket of this.liveSockets()) {
       if (socket === except) continue;
       const attachment =
         socket.deserializeAttachment() as SocketAttachment | null;
       if (attachment === null) continue;
       try {
-        socket.send(JSON.stringify(this.snapshotFor(attachment.guestId)));
+        this.sendUpdate(socket, attachment);
       } catch {
         // The close/error callback will update presence for remaining sockets.
       }

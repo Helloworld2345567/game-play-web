@@ -2,8 +2,9 @@ import type { JsonValue } from "../../core/game-rules";
 import { PROTOCOL_VERSION, type GameActionCommand, type RoomCommand,
   type RoomSnapshot, type ServerError, type LeftMessage } from "../../shared/protocol";
 import { createConcurrentActionTracker, sendOutstandingConcurrentActions } from "./concurrent-action-tracker";
-import { HttpProtocolError, HttpStatusError, parseServerMessage, roomProtocol } from "./room-protocol";
-import type { HttpPollingTransport, HttpPollingTransportOptions, HttpTransportResult } from "./http-polling-transport";
+import { HttpReadPolicy, type NetworkMode, type TransportHint } from "./transport-policy";
+import { DeltaGapError, HttpProtocolError, HttpStatusError, parseServerMessage, roomProtocol } from "./room-protocol";
+import type { HttpMode, HttpPollingTransport, HttpPollingTransportOptions, HttpTransportResult } from "./http-polling-transport";
 import { SessionMetrics, type RoomSessionMetric } from "./session-metrics";
 import { createGameActionCommand, createPrepareRoleCommand, createSelectRematchRuleCommand,
   isConcurrentRoom, type GameActionIdentity } from "./room-commands";
@@ -26,6 +27,8 @@ export interface RoomSessionView {
   readonly status: ConnectionState["kind"];
   readonly phase: ConnectionPhase;
   readonly transport: RoomTransport;
+  readonly mode: NetworkMode;
+  readonly latencyMs: number | null;
   readonly snapshot: RoomSnapshot | null;
   readonly pending: boolean;
   readonly pendingActionIds: ReadonlySet<string>;
@@ -52,6 +55,8 @@ export interface SessionWebSocketOptions {
   onMessage(data: unknown, socket: SessionSocket): void;
   onClose(socket: SessionSocket): void;
   onError(error: unknown, socket: SessionSocket): void;
+  onLatency(ms: number): void;
+  onHeartbeatTimeout(): void;
   onHandshakeTimeout(socket: SessionSocket): void;
 }
 export interface SessionWebSocketTransport {
@@ -63,7 +68,7 @@ export interface SessionWebSocketTransport {
   dispose(): void;
 }
 export type SessionHttpTransport = Pick<HttpPollingTransport,
-  "request" | "abortRequests" | "scheduleSync" | "clearScheduledSync" | "dispose">;
+  "request" | "abortRequests" | "scheduleSync" | "clearScheduledSync" | "dispose"> & { readonly supportsPush?: boolean };
 
 /** Browser and deterministic-test adapters use the same session interface. */
 export interface RoomSessionRuntime {
@@ -87,6 +92,8 @@ export interface RoomSessionOptions {
   nextActionIdentity(): GameActionIdentity;
   forgetConnection(): void;
   resolveErrorMessage?: RoomErrorMessageResolver;
+  hint?: TransportHint | null;
+  saveHint?: (hint: TransportHint | null) => void;
   emitMetric?: (metric: RoomSessionMetric) => void;
 }
 
@@ -101,14 +108,14 @@ export interface RoomSession {
 }
 
 export function initialRoomSessionView(): RoomSessionView {
-  return { status: "idle", phase: "connecting", transport: "websocket", snapshot: null,
+  return { status: "idle", phase: "connecting", transport: "websocket", mode: "websocket", latencyMs: null, snapshot: null,
     pending: false, pendingActionIds: new Set(), pendingActions: [], leaving: false,
     notice: null, fatalCode: null };
 }
 
 const HTTP_REQUEST_TIMEOUT_MS = 8_000;
 const WEBSOCKET_PROBE_INTERVAL_MS = 10_000;
-const HTTP_COMPATIBILITY_NOTICE = "实时连接暂不可用，已自动使用 HTTPS 兼容连接。";
+const HTTP_COMPATIBILITY_NOTICE = "已通过 HTTPS 连接，正在后台检测 WebSocket。";
 const fatalCodes = new Set([
   "room.full",
   "room.expired",
@@ -290,6 +297,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
   let generation = 0;
   let webSocketAttempt = 0;
   let httpAttempt = 0;
+  let unknownAttempts = 0;
   let retryTimer: TimerHandle | null = null;
   let initialSnapshotTimer: TimerHandle | null = null;
   let strictConfirmationTimer: TimerHandle | null = null;
@@ -299,7 +307,29 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
   let probeSnapshot: RoomSnapshot | null = null;
   let strictHttpInFlight = false;
   let leaveTimer: TimerHandle | null = null;
-  let httpSyncInFlight = false;
+  let reader: AbortController | null = null;
+  let fullSyncRequired = false;
+  let wsFailures = options.hint?.failures ?? 0;
+  let probeStarted = 0;
+  let slowPongs = 0;
+  let concurrentDeadline: TimerHandle | null = null;
+  let lastHint = options.hint;
+  const policy = new HttpReadPolicy(runtime.now(), options.hint);
+  function remember(mode: HttpMode): void {
+    if (lastHint?.mode === mode && lastHint.failures === wsFailures) return;
+    lastHint = { mode, failures: wsFailures };
+    options.saveHint?.(lastHint);
+  }
+  function recordLatency(mode: NetworkMode, ms: number): void {
+    metrics.record(mode, "latency", ms);
+    if (mode !== "websocket") policy.sample(ms);
+    const latencyMs = Math.round(mode === "websocket" ? ms : policy.latency!);
+    if (view.latencyMs === null || Math.abs(view.latencyMs - latencyMs) >= 10) updateView({ latencyMs });
+  }
+  function stopReader(): void {
+    reader?.abort();
+    reader = null;
+  }
   let httpRecovering = false;
   let httpNoticeShown = false;
   let pendingNeedsReconciliation = false;
@@ -320,6 +350,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       strictConfirmationTimer = null;
     }
     const actionIds = concurrentActions.actionIds();
+    if (actionIds.size === 0) {
+      clearConcurrentDeadline();
+      unknownAttempts = 0;
+    }
     const actions = concurrentActions.commands();
     updateView({
       pendingActionIds: actionIds, pendingActions: actions,
@@ -352,10 +386,11 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     invalidateSession: () => {
       sessionReady = null;
     },
+    getSnapshot: () => view.snapshot,
     getSnapshotRevision: () => {
       // An unchanged heartbeat cannot reconcile an outcome-unknown strict
       // command. Request one full snapshot before deciding it needs retry.
-      if (pendingNeedsReconciliation) return null;
+      if (pendingNeedsReconciliation || fullSyncRequired) return null;
       const current = view.snapshot;
       if (current === null) return null;
       const candidate = (current as unknown as Record<string, unknown>)
@@ -401,15 +436,21 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       if (!isHttpReady() || !runtime.isOnline() || !runtime.isVisible()) return;
       transition({ type: "probe", active: true });
       probeSnapshot = null;
+      probeStarted = runtime.now();
       // This deadline includes session/handshake and the initial snapshot.
       // An open socket without authoritative state is not ready to promote.
-      probeDeadline = runtime.setTimeout(failWebSocketProbe, HTTP_REQUEST_TIMEOUT_MS);
+      probeDeadline = runtime.setTimeout(() => {
+        metrics.record("websocket", "timeout", HTTP_REQUEST_TIMEOUT_MS);
+        failWebSocketProbe();
+      }, HTTP_REQUEST_TIMEOUT_MS);
       void websocketTransport?.connect().catch(failWebSocketProbe);
     }, delay);
   }
 
   function failWebSocketProbe(): void {
     if (!isProbing()) return;
+    wsFailures = Math.min(2, wsFailures + 1);
+    if (view.mode !== "websocket") remember(view.mode);
     cancelProbe();
     probeAttempt = Math.min(probeAttempt + 1, 3);
     scheduleWebSocketProbe();
@@ -421,7 +462,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     if (
       isStopped() || !isHttp() || !isProbing() ||
       next === null || current === null || !websocketTransport?.isOpen() ||
-      strictHttpInFlight || concurrentHttpPumpRunning || concurrentHttpInFlight.size > 0 || httpSyncInFlight ||
+      strictHttpInFlight || concurrentHttpPumpRunning || concurrentHttpInFlight.size > 0 || fullSyncRequired || !isHttpReady() ||
       pendingRevision !== null || concurrentActions.commands().length > 0 ||
       next.revision < current.revision ||
       (next.snapshotRevision ?? next.revision) < (current.snapshotRevision ?? current.revision)
@@ -431,12 +472,14 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     // until this synchronous handoff has a caught-up authoritative snapshot.
     clearProbeTimers();
     clearPollTimer();
+    stopReader();
     transition({ type: "probe", active: false });
     probeSnapshot = null;
     transition({ type: "transport", transport: "websocket" });
     httpRecovering = false;
     probeAttempt = 0;
     generation += 1;
+    updateView({ mode: "websocket", latencyMs: null });
     applySnapshot(next, "websocket");
     setNotice("实时连接已恢复。");
   }
@@ -485,6 +528,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       return;
     }
     const reconciliation = concurrentActions.reconcileSnapshot(next);
+    if (reconciliation.changed) clearConcurrentDeadline();
     for (const receipt of next.actionReceipts ?? []) {
       metrics.actionSettled(receipt.actionId, receipt.status === "rejected" ? "rejected" : "applied");
       concurrentHttpInFlight.delete(receipt.actionId);
@@ -510,7 +554,12 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     httpAttempt = 0;
     setTransportMode(source);
     setPhase("online");
-    metrics.online(source);
+    if (source === "websocket") {
+      wsFailures = 0;
+      if (lastHint) options.saveHint?.(null);
+      lastHint = null;
+    }
+    metrics.online(view.mode);
     if (pendingResolution === "retry") {
       setNotice("连接已恢复，但刚才的操作未被确认，请重试。");
     }
@@ -549,8 +598,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     if (message.actionId !== undefined) {
       metrics.actionSettled(message.actionId, "rejected");
       concurrentActions.reject(message.actionId);
+      clearConcurrentDeadline();
       concurrentHttpInFlight.delete(message.actionId);
       concurrentWebSocketSent.delete(message.actionId);
+      if (!isHttp()) watchConcurrentConfirmation();
     } else {
       metrics.actionSettled("strict", "rejected");
       pendingRevision = null;
@@ -572,11 +623,18 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
   };
 
   const postHttp = (
-    operation: "sync" | "command" | "leave",
+    operation: "command" | "leave",
     command?: RoomCommand,
     keepalive = false,
-  ): Promise<HttpTransportResult> =>
-    httpTransport.request(operation, command, { keepalive });
+  ): Promise<HttpTransportResult> => {
+    const mode = view.mode;
+    const currentGeneration = generation;
+    return httpTransport.request(operation, command, { keepalive,
+      onLatency(ms) {
+        if (generation === currentGeneration && !isStopped() && isHttp()) recordLatency(mode, ms);
+      },
+    });
+  };
 
   const failPermanentlyForHttp = (error: unknown): boolean => {
     if (!isPermanentHttpFailure(error)) return false;
@@ -592,70 +650,143 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     httpTransport.scheduleSync(delay, () => void syncHttp());
   };
 
-  async function syncHttp(): Promise<void> {
-    if (
-      isDisposed() ||
-      isStopped() ||
-      !isHttp() ||
-      httpSyncInFlight
-    ) {
-      return;
+  function requestFullSync(delay = 0): void {
+    fullSyncRequired = true;
+    stopReader();
+    scheduleHttpSync(delay);
+  }
+
+  function unknownResponse(error?: unknown): void {
+    metrics.record(view.mode, "unknown_response");
+    if (error instanceof DeltaGapError) metrics.record(view.mode, "delta_gap");
+    if (error instanceof Error && error.name === "TimeoutError") {
+      metrics.record(view.mode, "timeout", HTTP_REQUEST_TIMEOUT_MS);
     }
+    httpRecovering = true;
+    metrics.recovering();
+    pendingNeedsReconciliation = pendingRevision !== null;
+    setNotice("连接暂时中断，正在确认刚才的操作。");
+    setPhase(runtime.isOnline() ? "retrying" : "offline");
+    // Repeated POST failures must not spin through a working read endpoint.
+    const delay = unknownAttempts ? Math.min(8_000, 250 * 2 ** unknownAttempts) : 0;
+    unknownAttempts = Math.min(5, unknownAttempts + 1);
+    requestFullSync(delay);
+  }
+
+  async function syncHttp(): Promise<void> {
+    if (isStopped() || !isHttp() || reader) return;
     clearPollTimer();
     if (!runtime.isOnline()) {
       setPhase("offline");
       return;
     }
-    httpSyncInFlight = true;
-    const currentGeneration = generation;
+    const controller = new AbortController();
+    reader = controller;
+    const current = () => reader === controller && isHttp() && !isStopped();
+    const full = fullSyncRequired || pendingNeedsReconciliation || view.snapshot === null;
+    const mode = !httpTransport.supportsPush || full
+      ? "short-poll" : policy.choose(runtime.now(), runtime.isVisible());
+    const started = runtime.now();
     if (view.snapshot === null) setPhase("connecting");
-    try {
-      const message = await postHttp("sync");
-      if (isDisposed() || currentGeneration !== generation) return;
-      if (message.type !== "heartbeat") {
-        handleServerMessage(message, "http");
-      } else if (view.snapshot !== null) {
-        // A 204 is a transport-level heartbeat.  It must not resolve or
-        // clear any pending command because no receipt was delivered.
-        setTransportMode("http");
-        setPhase("online");
-        metrics.online("http");
+    if (mode !== "sse") updateView({ mode });
+    const receive = (message: HttpTransportResult) => {
+      if (!current()) return;
+      if (message.type === "error") {
+        // Read-lane failures must never reject a simultaneous command.
+        if (fatalCodes.has(message.code)) {
+          setNotice(humanizeError(message.code, view.snapshot, resolveErrorMessage));
+          setFatalCode(message.code);
+          setPhase("fatal");
+          return;
+        }
+        throw new Error(message.code);
       }
+      if (message.type === "left" || (full && message.type !== "snapshot")) {
+        throw new Error("snapshot required");
+      }
+      updateView({ mode });
+      if (message.type === "snapshot") {
+        fullSyncRequired = false;
+        applySnapshot(message, "http");
+      } else {
+        setPhase("online");
+        metrics.online(mode);
+      }
+      httpAttempt = 0;
+      if (mode === "long-poll") policy.pollVerified = true;
+      if (!full && runtime.isVisible()) remember(mode);
       flushConcurrentHttpCommands();
       scheduleWebSocketProbe();
-      if (!isStopped()) {
-        scheduleHttpSync(!runtime.isVisible() ? 2_500 : 1_000);
+      tryPromoteWebSocket();
+    };
+    try {
+      const message = await httpTransport.request("sync", undefined, {
+        mode, signal: controller.signal, firstEventMs: policy.firstEventMs(),
+        probePoll: mode === "long-poll" && !policy.pollVerified,
+        onLatency(ms) { if (current()) recordLatency(mode, ms); },
+        onEvent: receive,
+      });
+      if (!current()) return;
+      if (mode !== "sse") receive(message);
+      if (!current()) return;
+      let delay = 0;
+      if (!httpTransport.supportsPush) delay = runtime.isVisible() ? 1_000 : 2_500;
+      else if (mode === "short-poll" && !full) {
+        delay = policy.shortDelay(runtime.isVisible(), message.type === "snapshot", !!view.snapshot?.viewId);
+      } else if (mode === "long-poll" && message.type === "heartbeat" &&
+          runtime.now() - started < 1_000) {
+        // Some gateways answer a wait request immediately.
+        policy.failed(mode, runtime.now());
+        delay = policy.shortDelay(runtime.isVisible(), false, !!view.snapshot?.viewId);
       }
+      scheduleHttpSync(delay);
     } catch (error) {
-      if (isStopped() || currentGeneration !== generation) return;
+      if (!current()) return;
+      const gap = error instanceof DeltaGapError;
+      metrics.record(mode, gap ? "delta_gap" :
+        error instanceof Error && error.name === "TimeoutError" ? "timeout" : "interruption",
+        runtime.now() - started);
+      metrics.recovering();
+      if (gap && !full) {
+        fullSyncRequired = true;
+        scheduleHttpSync(0);
+        return;
+      }
+      if (mode !== "short-poll") {
+        policy.failed(mode, runtime.now());
+        // Keep the independent POST lane available during a read downgrade.
+        scheduleHttpSync(0);
+        return;
+      }
       if (failPermanentlyForHttp(error)) return;
       httpRecovering = true;
-      metrics.recovering();
       setPhase(runtime.isOnline() ? "retrying" : "offline");
       setNotice("HTTPS 兼容连接暂时中断，正在重试。");
-      const delay = Math.min(8_000, 500 * 2 ** httpAttempt);
-      httpAttempt += 1;
-      scheduleHttpSync(delay);
+      scheduleHttpSync(Math.min(8_000, 500 * 2 ** httpAttempt++));
     } finally {
-      httpSyncInFlight = false;
-      if (currentGeneration !== generation && !isStopped() && isHttp() && runtime.isOnline()) {
-        scheduleHttpSync(0);
-      }
+      if (reader === controller) reader = null;
       tryPromoteWebSocket();
     }
   }
 
-  const startHttpFallback = () => {
+  const startHttpFallback = (failed = true) => {
     if (isStopped() || isHttp()) return;
+    if (failed) {
+      slowPongs = 0;
+      wsFailures = Math.min(2, wsFailures + 1);
+      metrics.record("websocket", "interruption");
+    }
     transition({ type: "transport", transport: "http" });
+    updateView({ mode: "short-poll", latencyMs: null });
     metrics.fallback();
     pendingNeedsReconciliation = pendingRevision !== null;
+    fullSyncRequired = true;
     generation += 1;
     clearSocketTimers();
+    clearConcurrentDeadline();
     websocketTransport?.close();
     activeSocket = null;
     concurrentWebSocketSent.clear();
-    setTransportMode("http");
     setPhase(view.snapshot === null ? "connecting" : "retrying");
     void syncHttp();
   };
@@ -695,8 +826,9 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       await websocketTransport?.connect();
     } catch {
       if (!isDisposed() && currentGeneration === generation) {
-        setNotice("无法建立匿名会话，正在重试。");
-        scheduleWebSocketReconnect();
+        // Some browsers throw synchronously when WS is disabled. The
+        // HTTPS path can also retry a failed shared session bootstrap.
+        startHttpFallback();
       }
       return;
     }
@@ -711,6 +843,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     try {
       const message = await postHttp("command", command);
       if (isStopped() || currentGeneration !== generation) return;
+      if (message.type === "error" && message.code === "room.connection_required") {
+        unknownResponse();
+        return;
+      }
       if (message.type === "snapshot") {
         // Unlike an unsolicited snapshot, this response acknowledges this
         // exact HTTP command, including successful no-op decisions.
@@ -721,19 +857,11 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       if (message.type !== "heartbeat") {
         handleServerMessage(message, "http");
       }
-      if (message.type === "heartbeat") scheduleHttpSync(0);
+      if (message.type === "heartbeat") unknownResponse();
     } catch (error) {
       if (isStopped() || currentGeneration !== generation) return;
-      if (failPermanentlyForHttp(error)) return;
-      // A full sync may have already reconciled the action while its
-      // original response was in flight. Do not undo that recovery.
-      if (pendingRevision === null && isHttpReady()) return;
-      httpRecovering = true;
-      metrics.recovering();
-      pendingNeedsReconciliation = pendingRevision !== null;
-      setNotice("连接暂时中断，正在确认刚才的操作。");
-      setPhase(runtime.isOnline() ? "retrying" : "offline");
-      scheduleHttpSync(0);
+      if (!(error instanceof HttpProtocolError) && failPermanentlyForHttp(error)) return;
+      unknownResponse(error);
     } finally {
       strictHttpInFlight = false;
       if (!isDisposed()) publishPending();
@@ -762,6 +890,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       if (isStopped() || currentGeneration !== generation) {
         return false;
       }
+      if (message.type === "error" && message.code === "room.connection_required") {
+        unknownResponse();
+        return false;
+      }
       if (message.type !== "heartbeat") {
         handleServerMessage(message, "http");
       }
@@ -769,20 +901,21 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
         // A command endpoint should return a snapshot or an error. Treat a
         // heartbeat as outcome-unknown so the next clientSeq cannot
         // overtake this action; sync will restart the lane from pending.
-        scheduleHttpSync(0);
+        unknownResponse();
         return false;
       }
+      if (concurrentActions.actionIds().has(actionId)) {
+        unknownResponse();
+        return false;
+      }
+      unknownAttempts = 0;
       return true;
     } catch (error) {
       if (isStopped() || currentGeneration !== generation) {
         return false;
       }
-      if (failPermanentlyForHttp(error)) return false;
-      httpRecovering = true;
-      metrics.recovering();
-      setNotice("连接暂时中断，正在确认刚才的操作。");
-      setPhase(runtime.isOnline() ? "retrying" : "offline");
-      scheduleHttpSync(0);
+      if (!(error instanceof HttpProtocolError) && failPermanentlyForHttp(error)) return false;
+      unknownResponse(error);
       // The server may have committed this request before the response was
       // lost. Stop the lane here; later sequence numbers must not overtake
       // it until sync confirms the state and the pending queue is retried
@@ -838,6 +971,23 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     })();
   }
 
+  function clearConcurrentDeadline(): void {
+    if (concurrentDeadline !== null) runtime.clearTimeout(concurrentDeadline);
+    concurrentDeadline = null;
+  }
+
+  function watchConcurrentConfirmation(): void {
+    if (concurrentDeadline !== null || concurrentWebSocketSent.size === 0) return;
+    concurrentDeadline = runtime.setTimeout(() => {
+      concurrentDeadline = null;
+      if (!isStopped() && !isHttp() && concurrentActions.actionIds().size) {
+        metrics.record("websocket", "timeout", HTTP_REQUEST_TIMEOUT_MS);
+        metrics.record("websocket", "unknown_response");
+        startHttpFallback();
+      }
+    }, HTTP_REQUEST_TIMEOUT_MS);
+  }
+
   function flushConcurrentWebSocketCommands(socket: SessionSocket): void {
     if (
       isDisposed() ||
@@ -857,6 +1007,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
         }
       },
     );
+    watchConcurrentConfirmation();
     if (!sent) {
       startHttpFallback();
     }
@@ -865,6 +1016,15 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
   websocketTransport = runtime.createWebSocketTransport({
     url: options.websocketUrl,
     ensureSession,
+    onLatency(ms) {
+      if (isStopped() || isHttp()) return;
+      recordLatency("websocket", ms);
+      slowPongs = ms > Math.max(1_500, (policy.latency ?? 0) * 3) ? slowPongs + 1 : 0;
+      if (slowPongs >= 2) {
+        slowPongs = 0;
+        startHttpFallback();
+      }
+    },
     onOpen: (socket) => {
       if (isStopped()) return;
       if (isProbing()) {
@@ -875,7 +1035,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       activeSocket = socket;
       setPhase("syncing");
       lastServerMessageAt = runtime.now();
-      initialSnapshotTimer = runtime.setTimeout(() => startHttpFallback(), HTTP_REQUEST_TIMEOUT_MS);
+      initialSnapshotTimer = runtime.setTimeout(() => {
+        metrics.record("websocket", "timeout", HTTP_REQUEST_TIMEOUT_MS);
+        startHttpFallback();
+      }, HTTP_REQUEST_TIMEOUT_MS);
     },
     onMessage: (data, socket) => {
       if (isDisposed() || activeSocket !== socket) return;
@@ -897,9 +1060,18 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
         setNotice("收到无法识别的服务器消息。");
         return;
       }
+      let message;
+      try {
+        message = roomProtocol.decodeUpdate(raw, isProbing() ? probeSnapshot : view.snapshot);
+      } catch {
+        metrics.record("websocket", "delta_gap");
+        if (isProbing()) failWebSocketProbe();
+        else startHttpFallback();
+        return;
+      }
       if (isProbing()) {
-        const message = parseServerMessage(raw);
-        if (message?.type !== "snapshot") {
+        if (message?.type !== "snapshot" ||
+            (!probeSnapshot && runtime.now() - probeStarted > policy.firstEventMs())) {
           failWebSocketProbe();
           return;
         }
@@ -913,7 +1085,6 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
         setPhase("fatal");
         return;
       }
-      const message = parseServerMessage(raw);
       if (message === null) {
         setNotice("服务器协议不兼容，请刷新页面。");
         return;
@@ -934,8 +1105,17 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       if (runtime.isOnline()) startHttpFallback();
       else scheduleWebSocketReconnect();
     },
-    onError: () => undefined,
+    onError: () => {
+      if (isProbing()) failWebSocketProbe();
+      else if (!isStopped() && runtime.isOnline()) startHttpFallback();
+    },
+    onHeartbeatTimeout: () => {
+      metrics.record("websocket", "timeout", HTTP_REQUEST_TIMEOUT_MS);
+      if (isProbing()) failWebSocketProbe();
+      else if (!isStopped()) startHttpFallback();
+    },
     onHandshakeTimeout: () => {
+      metrics.record("websocket", "timeout", 2_500);
       if (isProbing()) { failWebSocketProbe(); return; }
       if (!isStopped()) startHttpFallback();
     },
@@ -961,8 +1141,12 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       pendingNeedsReconciliation = true;
       metrics.recovering();
       setNotice("正在重新同步，确认刚才的操作。");
-      if (isHttp()) scheduleHttpSync(0);
-      else startHttpFallback();
+      if (isHttp()) requestFullSync();
+      else {
+        metrics.record("websocket", "timeout", HTTP_REQUEST_TIMEOUT_MS);
+        metrics.record("websocket", "unknown_response");
+        startHttpFallback();
+      }
     }, HTTP_REQUEST_TIMEOUT_MS);
   };
 
@@ -975,7 +1159,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       if (isHttp()) {
         if (!runtime.isOnline() || !isHttpReady()) return false;
         if (!concurrentActions.add(command)) return false;
-        metrics.actionStarted(command.actionId, "http");
+        metrics.actionStarted(command.actionId, view.mode);
         publishPending();
         setNotice(null);
         flushConcurrentHttpCommands();
@@ -988,6 +1172,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
       setNotice(null);
       if (websocketTransport.send(roomProtocol.encodeCommand(command))) {
         concurrentWebSocketSent.add(command.actionId);
+        watchConcurrentConfirmation();
       } else {
         concurrentWebSocketSent.delete(command.actionId);
         startHttpFallback();
@@ -998,7 +1183,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     if (isHttp()) {
       if (!runtime.isOnline() || !isHttpReady()) return false;
       pendingRevision = command.expectedRevision;
-      metrics.actionStarted("strict", "http");
+      metrics.actionStarted("strict", view.mode);
       watchStrictConfirmation();
       pendingNeedsReconciliation = false;
       publishPending();
@@ -1024,7 +1209,7 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     if (isStopped() || connection.kind === "idle") return;
     if (isHttp()) {
       httpAttempt = 0;
-      scheduleHttpSync(0);
+      requestFullSync();
       return;
     }
     generation += 1;
@@ -1080,11 +1265,15 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     metrics.recovering();
     pendingNeedsReconciliation = pendingRevision !== null;
     setPhase("offline");
+    fullSyncRequired = true;
+    clearConcurrentDeadline();
+    clearSocketTimers();
     cancelProbe();
     if (isHttp()) {
       httpRecovering = true;
       concurrentHttpInFlight.clear();
       clearPollTimer();
+      stopReader();
       abortHttpRequests();
       return;
     }
@@ -1101,9 +1290,16 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
   };
   const handleVisibility = () => {
     if (isStopped()) return;
-    if (!runtime.isVisible()) { cancelProbe(); return; }
+    if (!runtime.isVisible()) {
+      cancelProbe();
+      if (isHttp() && !fullSyncRequired) {
+        stopReader();
+        scheduleHttpSync(0);
+      }
+      return;
+    }
     if (isHttp()) {
-      scheduleHttpSync(0);
+      requestFullSync();
       scheduleWebSocketProbe(0);
       return;
     }
@@ -1121,8 +1317,10 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
     clearSocketTimers();
     if (strictConfirmationTimer !== null) runtime.clearTimeout(strictConfirmationTimer);
     strictConfirmationTimer = null;
+    clearConcurrentDeadline();
     cancelProbe();
     clearPollTimer();
+    stopReader();
     abortHttpRequests();
     strictHttpInFlight = false;
     pendingRevision = null;
@@ -1150,7 +1348,8 @@ export function createRoomSession(options: RoomSessionOptions): RoomSession {
         else if (event === "offline") handleOffline();
         else handleVisibility();
       });
-      if (runtime.isOnline()) void connectWebSocket();
+      if (runtime.isOnline() && wsFailures >= 2) startHttpFallback(false);
+      else if (runtime.isOnline()) void connectWebSocket();
       else setPhase("offline");
     },
     submit(intent) {

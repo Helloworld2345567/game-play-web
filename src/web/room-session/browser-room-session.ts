@@ -1,3 +1,5 @@
+import { readHint, saveHint } from "./transport-policy";
+import { DELTA_VERSION } from "../../shared/room-sync";
 import { createRoomSession, type RoomErrorMessageResolver, type RoomSessionRuntime } from "./room-session";
 import { ensureBrowserSession } from "./browser-session";
 import { nextClientSequence } from "./room-commands";
@@ -15,6 +17,7 @@ function websocketUrl(roomId: string, connectionId: string): string {
     location.href,
   );
   url.searchParams.set("connectionId", connectionId);
+  url.searchParams.set("delta", String(DELTA_VERSION));
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.href;
 }
@@ -113,6 +116,8 @@ export function createBrowserRoomSession(
     connectionId: connection.id,
     websocketUrl: websocketUrl(roomId, connection.id),
     runtime: browserRuntime,
+    hint: readHint(),
+    saveHint,
     ensureSession: (signal) => ensureBrowserSession(displayName, signal),
     nextActionIdentity() {
       sequence = nextClientSequence(sequence);

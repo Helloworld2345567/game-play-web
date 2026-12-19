@@ -14,7 +14,7 @@
 
 - 一个 `GameRoom` Durable Object 保存一个房间，房间内事件串行处理，并在持久化后广播公开快照。
 - 建房、席位、观众、复赛、容量、身份和网络恢复遵循 [CONTEXT.md](CONTEXT.md) 中的契约。
-- WebSocket 是首选通道；受限网络使用同源 HTTPS 兼容通道，并后台探测恢复实时连接。动作确认、重试和切换规则见 CONTEXT。
+- WebSocket 是首选通道；受限网络自动改用同源 HTTPS 的 SSE、长轮询或自适应短轮询，动作独立 POST，后台探测恢复 WebSocket。房间显示当前方式和应用层延迟。增量同步、本地诊断与对比结果见[性能文档](docs/PERFORMANCE.md)。
 - 匿名身份使用签名 HttpOnly Cookie；游客可设置昵称，房间上限为 10 个，观众不占玩家席位。
 - 每个规则版本使用不可变 `ruleSetId`。隐藏信息只能通过按观看者生成的公开投影发送。
 

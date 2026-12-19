@@ -95,10 +95,12 @@ const MIN_SESSION_SECRET_BYTES = 32;
 const PRODUCTION_ORIGINS = new Set(["https://play.ym0v0.com"]);
 
 const SESSION_RATE_LIMIT: SoftRateLimitConfig = {
+  ipCapacity: 120,
   capacity: 20,
   windowMs: 60_000,
 };
 const PRESENCE_RATE_LIMIT: SoftRateLimitConfig = {
+  ipCapacity: 960,
   capacity: 60,
   windowMs: 60_000,
 };
@@ -111,18 +113,21 @@ const LEADERBOARD_RECORD_RATE_LIMIT: SoftRateLimitConfig = {
   windowMs: 60_000,
 };
 const ROOM_CREATION_RATE_LIMIT: SoftRateLimitConfig = {
+  ipCapacity: 12,
   capacity: 5,
   windowMs: 60_000,
 };
-// HTTPS fallback polls once per second while a Room is open. Keep enough burst
-// for a few browser tabs while still putting a cheap edge-local ceiling in
-// front of every Room request. Cloudflare WAF/Rate Limiting remains the
-// distributed enforcement boundary in production.
-const ROOM_HTTP_RATE_LIMIT: SoftRateLimitConfig = {
-  capacity: 240,
-  windowMs: 60_000,
+// A long poll can wake for every action. Keep a separate budget for
+// untrusted traffic so an anonymous burst cannot starve signed Guests.
+const ROOM_READ_LIMIT = { capacity: 60, ipCapacity: 600, windowMs: 2_500 };
+const ROOM_HTTP_LIMITS = {
+  sync: { scope: "room:sync", config: ROOM_READ_LIMIT },
+  events: { scope: "room:sync", config: ROOM_READ_LIMIT },
+  command: { scope: "room:command", config: { capacity: 60, ipCapacity: 960, windowMs: 5_000 } },
+  leave: { scope: "room:leave", config: { capacity: 20, ipCapacity: 240, windowMs: 60_000 } },
 };
 const ROOM_WEBSOCKET_RATE_LIMIT: SoftRateLimitConfig = {
+  ipCapacity: 240,
   capacity: 30,
   windowMs: 60_000,
 };
@@ -139,8 +144,8 @@ function unauthenticatedRateLimitFor(
   if (/^\/api\/rooms\/[A-Za-z0-9_-]+\/websocket$/u.test(pathname)) {
     return { scope: "room:websocket", config: ROOM_WEBSOCKET_RATE_LIMIT };
   }
-  if (/^\/api\/rooms\/[A-Za-z0-9_-]+\/(sync|command|leave)$/u.test(pathname)) {
-    return { scope: "room:http", config: ROOM_HTTP_RATE_LIMIT };
+  if (/^\/api\/rooms\/[A-Za-z0-9_-]+\/(sync|events|command|leave)$/u.test(pathname)) {
+    return { scope: "room:anonymous", config: { capacity: 40, windowMs: 10_000 } };
   }
   if (method !== "POST") return null;
   if (pathname === "/api/stats") {
@@ -769,6 +774,7 @@ async function forwardWebSocket(
   const id = env.ROOMS.idFromName(roomId);
   const stub = env.ROOMS.get(id, { locationHint: "apac" });
   const internalUrl = new URL("https://room.internal/websocket");
+  if (externalUrl.searchParams.get("delta") === "1") internalUrl.searchParams.set("delta", "1");
   if (connectionIds[0] !== undefined) {
     internalUrl.searchParams.set("connectionId", connectionIds[0]);
   }
@@ -782,16 +788,16 @@ async function forwardRoomHttp(
   env: WorkerEnv,
   guest: GuestSession,
   roomId: string,
-  action: "sync" | "command" | "leave",
+  action: keyof typeof ROOM_HTTP_LIMITS,
 ): Promise<Response> {
   if (request.method !== "POST" || !ROOM_ID_PATTERN.test(roomId)) {
     return json({ error: "room.invalid_request" }, { status: 400 });
   }
   const rateLimit = checkSoftRateLimit(
     request,
-    "room:http",
+    ROOM_HTTP_LIMITS[action].scope,
     guest.guestId,
-    ROOM_HTTP_RATE_LIMIT,
+    ROOM_HTTP_LIMITS[action].config,
   );
   if (!rateLimit.allowed) {
     return rateLimitResponse("room.rate_limited", rateLimit);
@@ -814,11 +820,12 @@ async function forwardRoomHttp(
     new Request(`https://room.internal/${action}`, {
       method: "POST",
       headers: internalHeaders,
+      signal: request.signal,
       body,
     }),
   );
   const headers = new Headers(response.headers);
-  headers.set("Cache-Control", "no-store");
+  headers.set("Cache-Control", action === "events" ? "no-store, no-transform" : "no-store");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "same-origin");
   headers.set("X-Frame-Options", "DENY");
@@ -910,7 +917,7 @@ export default {
       if (unauthenticatedRateLimit !== null) {
         const rateLimit = checkSoftRateLimit(
           request,
-          unauthenticatedRateLimit.scope,
+          "anonymous:" + unauthenticatedRateLimit.scope,
           undefined,
           unauthenticatedRateLimit.config,
         );
@@ -1299,7 +1306,7 @@ export default {
       return forwardWebSocket(request, env, guest, match[1]);
     }
     const httpMatch = url.pathname.match(
-      /^\/api\/rooms\/([A-Za-z0-9_-]+)\/(sync|command|leave)$/u,
+      /^\/api\/rooms\/([A-Za-z0-9_-]+)\/(sync|events|command|leave)$/u,
     );
     if (httpMatch?.[1] && httpMatch[2]) {
       return forwardRoomHttp(
@@ -1307,7 +1314,7 @@ export default {
         env,
         guest,
         httpMatch[1],
-        httpMatch[2] as "sync" | "command" | "leave",
+        httpMatch[2] as keyof typeof ROOM_HTTP_LIMITS,
       );
     }
     return json({ error: "request.not_found" }, { status: 404 });

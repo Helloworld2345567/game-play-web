@@ -44,7 +44,7 @@ test("refreshes the platform stats with one stable page Presence", async ({
   const stats = page.getByLabel("平台实时状态");
   await expect(stats).toContainText("在线 1 人");
 
-  await page.clock.fastForward(10_000);
+  await page.clock.fastForward(20_000);
 
   await expect(stats).toContainText("在线 2 人");
   await expect(stats).toContainText("房间 1 个");

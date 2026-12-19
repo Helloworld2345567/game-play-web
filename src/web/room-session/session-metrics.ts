@@ -1,15 +1,48 @@
-export type SessionTransport = "http" | "websocket";
+import type { NetworkMode } from "./transport-policy";
+
+export type SessionTransport = "http" | NetworkMode;
 export type ActionResolution = "applied" | "rejected" | "state_advanced" | "unconfirmed";
 
 /** Anonymous, local-only timings; no Room, Guest, command ID or payload. */
 export interface RoomSessionMetric {
-  name: "action_delivery" | "connection_recovery" | "websocket_recovery";
+  name: "action_delivery" | "connection_recovery" | "websocket_recovery"
+    | "latency" | "timeout" | "interruption" | "unknown_response" | "delta_gap";
   durationMs: number;
   transport: SessionTransport;
   outcome?: ActionResolution;
 }
 
+// One ring per fixed transport/measurement pair. Only numeric timings
+// survive delivery. No persistence, uploads or high-cardinality labels.
+export class NetworkDiagnostics {
+  private readonly samples = new Map<string, { count: number; times: number[] }>();
+
+  add(metric: RoomSessionMetric): void {
+    const key = `${metric.transport}.${metric.name}`;
+    const series = this.samples.get(key) ?? { count: 0, times: [] };
+    series.times[series.count++ % 128] = Math.round(metric.durationMs);
+    this.samples.set(key, series);
+  }
+
+  report() {
+    return Object.fromEntries([...this.samples].map(([key, series]) => {
+      const sorted = series.times.slice().sort((a, b) => a - b);
+      const percentile = (p: number) => sorted[Math.ceil(sorted.length * p) - 1];
+      return [key, { count: series.count, samples: sorted.length,
+        p50Ms: percentile(0.5), p95Ms: percentile(0.95), p99Ms: percentile(0.99) }];
+    }));
+  }
+}
+
+const diagnostics = new NetworkDiagnostics();
+
+declare global {
+  interface Window { roomNetworkDiagnostics?: () => ReturnType<NetworkDiagnostics["report"]> }
+}
+
 export function emitRoomSessionMetric(metric: RoomSessionMetric): void {
+  diagnostics.add(metric);
+  window.roomNetworkDiagnostics ??= () => diagnostics.report();
   window.dispatchEvent(new CustomEvent("room-session-metric", { detail: metric }));
 }
 
@@ -22,6 +55,10 @@ export class SessionMetrics {
     private readonly emit: (metric: RoomSessionMetric) => void = emitRoomSessionMetric,
     private readonly now: () => number = () => performance.now(),
   ) {}
+
+  record(transport: SessionTransport, name: RoomSessionMetric["name"], durationMs = 0): void {
+    this.emit({ transport, name, durationMs: Math.max(0, durationMs) });
+  }
 
   actionStarted(key: string, transport: SessionTransport): void {
     // Diagnostics must remain bounded even if a broken peer never acknowledges.

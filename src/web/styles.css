@@ -610,8 +610,19 @@ button:disabled {
   gap: 14px;
 }
 
-.room-topbar .connection-pill {
+.room-topbar .connection-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px 10px;
   justify-self: end;
+}
+
+.connection-detail {
+  color: var(--theme-muted, #aca498);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
 }
 
 .connection-pill {
@@ -1182,7 +1193,7 @@ button:disabled {
   }
 
   .landing > .topbar .platform-stats,
-  .room-topbar .connection-pill {
+  .room-topbar .connection-info {
     grid-column: 1 / -1;
     grid-row: 2;
     justify-self: end;

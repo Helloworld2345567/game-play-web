@@ -1,3 +1,4 @@
+import { STREAM_DURATION_MS } from "../src/shared/room-sync";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { env } from "cloudflare:workers";
 import {
@@ -312,7 +313,7 @@ async function postRoomHttp(
 
 async function postRoomHttpRaw(
   stub: DurableObjectStub<GameRoom>,
-  path: "sync" | "command" | "leave",
+  path: "sync" | "command" | "leave" | "events",
   guestId: string,
   body: Record<string, unknown>,
 ): Promise<Response> {
@@ -1289,6 +1290,135 @@ describe("GameRoom Durable Object", () => {
         seats: { "seat-a": { occupied: true, online: true } },
       },
     });
+  });
+
+  it("measures lease checkpoints for 120 seconds of idle legacy polling and SSE renewals", async () => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    try {
+      for (const streaming of [false, true]) {
+        clock.mockReturnValue(start);
+        const stub = await initializeRoom(streaming ? "room-idle-sse" : "room-idle-sync");
+        const body = { v: 1, connectionId: crypto.randomUUID(), delta: streaming ? 1 : undefined };
+        const initial = (await postRoomHttp(stub, "sync", "guest-creator", body)).message;
+        const observed = await runInDurableObject(stub, async (room, state) => {
+          const puts = vi.spyOn(state.storage, "put");
+          const alarms = vi.spyOn(state.storage, "setAlarm");
+          try {
+            let reads = 0;
+            const interval = streaming ? STREAM_DURATION_MS : 1_000;
+            for (let t = interval; t <= 120_000; t += interval) {
+              clock.mockReturnValue(start + t);
+              const result = await room.fetch(new Request("https://room.internal/" + (streaming ? "events" : "sync"), {
+                method: "POST",
+                headers: { "Content-Type": "application/json", "X-Internal-Guest-Id": "guest-creator" },
+                body: JSON.stringify({ ...body, sinceSnapshotRevision: initial.snapshotRevision, base: initial.viewId }),
+              }));
+              expect(result.status).toBe(streaming ? 200 : 204);
+              await result.body?.cancel();
+              reads++;
+            }
+            return { reads, puts: puts.mock.calls.length, alarms: alarms.mock.calls.length };
+          } finally {
+            puts.mockRestore();
+            alarms.mockRestore();
+          }
+        });
+        expect(observed).toEqual(streaming
+          ? { reads: 5, puts: 5, alarms: 5 }
+          : { reads: 120, puts: 24, alarms: 24 });
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("keeps long waits outside the room lock and delivers the committed delta to both lanes", async () => {
+    const stub = await initializeRoom("long-poll-commit");
+    const guest = "guest-creator";
+    const body = { v: 1, delta: 1, connectionId: crypto.randomUUID() };
+    const initial = (await postRoomHttp(stub, "sync", guest, body)).message;
+    const waiting = { ...body, base: initial.viewId, sinceSnapshotRevision: initial.snapshotRevision, waitMs: 4_000 };
+    let returned = false;
+    const pending = postRoomHttpRaw(stub, "sync", guest, waiting).then(response => {
+      returned = true;
+      return response;
+    });
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(returned).toBe(false);
+    const command = await postRoomHttp(stub, "command", guest, {
+      ...body, base: initial.viewId,
+      command: { v: 1, type: "prepare_role", roleId: "black", expectedRevision: 0 },
+    });
+    expect(command.message).toMatchObject({ type: "delta", base: initial.viewId, revision: 1 });
+    const poll = await pending;
+    expect(poll.status).toBe(200);
+    expect(await poll.json()).toEqual(command.message);
+    const persisted = await runInDurableObject(stub, (_, state) => state.storage.get<StoredRoom>("room"));
+    expect(persisted?.revision).toBe(1);
+    const latest = { ...body, base: command.message.viewId, sinceSnapshotRevision: command.message.snapshotRevision };
+    const timeout = await postRoomHttpRaw(stub, "sync", guest, { ...latest, waitMs: 50 });
+    expect(timeout.status).toBe(204);
+    expect(timeout.headers.get("X-Room-Poll")).toBe("1");
+    for (const patch of [{ delta: 77 }, { base: "unknown" }, { base: undefined }]) {
+      const reset = await postRoomHttp(stub, "sync", guest, { ...latest, ...patch });
+      expect(reset.message).toMatchObject({ type: "snapshot", revision: 1 });
+    }
+    await postRoomHttp(stub, "sync", "guest-second", { ...body, connectionId: crypto.randomUUID() });
+    expect((await postRoomHttp(stub, "sync", guest, waiting)).message.type).toBe("snapshot");
+  });
+
+  it("replaces a waiting reader, streams changes and closes just that scope on leave", async () => {
+    const stub = await initializeRoom("replace-poll-stream");
+    const body = { v: 1, connectionId: crypto.randomUUID(), delta: 1 };
+    const guest = "guest-creator";
+    const initial = (await postRoomHttp(stub, "sync", guest, body)).message;
+    const current = { ...body, base: initial.viewId, sinceSnapshotRevision: initial.snapshotRevision };
+    const pending = postRoomHttpRaw(stub, "sync", guest, { ...current, waitMs: 4_000 });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const stream = await postRoomHttpRaw(stub, "events", guest, current);
+    expect(stream.headers.get("Content-Type")).toContain("text/event-stream");
+    const reader = stream.body!.getReader();
+    const read = async () => JSON.parse(new TextDecoder().decode((await reader.read()).value).slice(6));
+    expect(await read()).toEqual({ type: "heartbeat" });
+    expect((await pending).status).toBe(204);
+    await postRoomHttp(stub, "sync", "guest-invitee", { ...body, connectionId: crypto.randomUUID() });
+    expect(await read()).toMatchObject({ type: "delta", revision: 1 });
+    await postRoomHttp(stub, "leave", guest, body);
+    expect(await read()).toMatchObject({ type: "error", code: "room.connection_required" });
+    expect((await reader.read()).done).toBe(true);
+    expect((await postRoomHttp(stub, "sync", guest, body)).message.code).toBe("room.connection_required");
+  });
+
+  it("allows HTTPS to replace a lingering socket at the Guest cap, without granting another scope", async () => {
+    const stub = await initializeRoom("full-socket-fallback");
+    const guest = "guest-creator";
+    const ids = Array.from({ length: 4 }, () => crypto.randomUUID());
+    for (const id of ids) await connect(stub, guest, undefined, id);
+    const sync = (connectionId: string) => postRoomHttp(stub, "sync", guest, { v: 1, connectionId });
+    expect((await sync(ids[0]!)).message.type).toBe("snapshot");
+    expect((await sync(crypto.randomUUID())).message.code).toBe("room.too_many_connections");
+    for (const id of ids) {
+      expect((await postRoomHttp(stub, "leave", guest, { v: 1, connectionId: id })).message.type).toBe("left");
+    }
+    expect((await sync(crypto.randomUUID())).message.code).toBe("room.expired");
+  });
+
+  it("shares one connection slot with a WebSocket probe and fences it on HTTP leave", async () => {
+    const stub = await initializeRoom("full-probe");
+    const guest = "guest-creator";
+    const ids = Array.from({ length: 4 }, () => crypto.randomUUID());
+    for (const connectionId of ids) {
+      await postRoomHttp(stub, "sync", guest, { v: 1, connectionId });
+    }
+    const probe = await connect(stub, guest, undefined, ids[0]!);
+    expect(probe.firstMessage.type).toBe("snapshot");
+    expect((await connect(stub, guest)).firstMessage.code).toBe("room.too_many_connections");
+    const closed = new Promise<void>(resolve => probe.socket.addEventListener("close", () => resolve()));
+    await postRoomHttp(stub, "leave", guest, { v: 1, connectionId: ids[0] });
+    await closed;
+    expect((await connect(stub, guest, undefined, ids[0]!)).firstMessage.code).toBe("room.connection_required");
+    expect((await postRoomHttp(stub, "sync", guest, { v: 1, connectionId: ids[1] })).message.type).toBe("snapshot");
   });
 
   it("returns a lightweight heartbeat when HTTP fallback already has the latest snapshot", async () => {

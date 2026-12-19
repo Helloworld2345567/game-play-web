@@ -1,6 +1,8 @@
 export interface SoftRateLimitConfig {
   /** Maximum burst and the number of tokens replenished over this window. */
   capacity: number;
+  /** Separate, coarser aggregate budget for many Guests behind one NAT. */
+  ipCapacity?: number;
   windowMs: number;
 }
 
@@ -91,20 +93,20 @@ export function checkSoftRateLimit(
   const now = Date.now();
   prune(now);
   const ip = clientIp(request);
-  const keys = [
-    ...(guestId ? [`${scope}:guest:${guestId}`] : []),
-    ...(ip ? [`${scope}:ip:${ip}`] : []),
+  const limits = [
+    ...(guestId ? [{ key: `${scope}:guest:${guestId}`, limit: config }] : []),
+    ...(ip ? [{ key: `${scope}:ip:${ip}`, limit: {
+      capacity: config.ipCapacity ?? config.capacity, windowMs: config.windowMs,
+    } }] : []),
   ];
-  if (keys.length === 0) return { allowed: true, retryAfterSeconds: 0 };
-
-  const current = keys.map((key) => ({ key, bucket: bucketFor(key, config, now) }));
+  const current = limits.map(({ key, limit }) => ({ key, limit, bucket: bucketFor(key, limit, now) }));
   const blocked = current.filter(({ bucket }) => bucket.tokens < 1);
   if (blocked.length > 0) {
     for (const { key, bucket } of current) touch(key, bucket);
     return {
       allowed: false,
       retryAfterSeconds: Math.max(
-        ...blocked.map(({ bucket }) => retryAfterSeconds(bucket.tokens, config)),
+        ...blocked.map(({ bucket, limit }) => retryAfterSeconds(bucket.tokens, limit)),
       ),
     };
   }

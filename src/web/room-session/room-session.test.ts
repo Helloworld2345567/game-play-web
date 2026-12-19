@@ -205,7 +205,61 @@ describe("RoomSession lifecycle and action delivery", () => {
     expect(h.sent[0]).toMatchObject({ actionId: "action-3", clientSeq: 3 });
   });
 
-  it("recovers a lost rejected HTTP receipt after a 204 heartbeat", async () => {
+  it("restarts a lost concurrent POST from the lowest pending identity after a full sync", async () => {
+    const initial = snapshot(7, { actionConsistency: "concurrent_idempotent", actionReceipts: [] });
+    const h = harness(initial);
+    await h.fallback();
+    const attempts: number[] = [];
+    const lost = deferred<HttpTransportResult>();
+    h.respondWith(async call => {
+      if (call.operation === "sync") return initial;
+      if (call.command?.type !== "game_action") throw new Error("unexpected command");
+      const command = call.command;
+      attempts.push(command.clientSeq!);
+      if (attempts.length === 1) return lost.promise;
+      return snapshot(7 + command.clientSeq!, {
+        actionConsistency: "concurrent_idempotent",
+        actionReceipts: [{ actionId: command.actionId!, clientSeq: command.clientSeq!,
+          revision: 7 + command.clientSeq!, status: "applied" }],
+      });
+    });
+    for (const cell of [1, 2]) expect(h.session.submit({ type: "game_action", payload: { cell } })).toBe(true);
+    expect(attempts).toEqual([1]);
+    lost.reject(new Error("unknown"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.calls.at(-3)).toMatchObject({ operation: "sync", since: null });
+    expect(attempts).toEqual([1, 1, 2]);
+    expect(h.session.getView().pending).toBe(false);
+    expect(h.metrics).toHaveBeenCalledWith(expect.objectContaining({ name: "unknown_response" }));
+  });
+
+  it("recovers a broken WebSocket delta via a full snapshot and ignores the old socket", async () => {
+    const h = harness(snapshot(7, { viewId: "first" }));
+    await h.start();
+    const stale = h.getSocket();
+    h.setAuthoritative(snapshot(10));
+    h.receive({ v: 1, type: "delta", base: "absent", snapshotRevision: 10 });
+    await vi.advanceTimersByTimeAsync(0);
+    h.receive(snapshot(88), stale);
+    expect(h.calls[0]).toMatchObject({ operation: "sync", since: null });
+    expect(h.session.getView()).toMatchObject({ phase: "online", transport: "http", snapshot: { revision: 10 } });
+    expect(h.metrics).toHaveBeenCalledWith(expect.objectContaining({ name: "delta_gap" }));
+  });
+
+  it("recovers concurrent receipts when the WebSocket stays open without acknowledgement", async () => {
+    const h = harness(snapshot(7, { actionConsistency: "concurrent_idempotent" }));
+    await h.start();
+    h.session.submit({ type: "game_action", payload: { cell: 1 } });
+    h.setAuthoritative(snapshot(8, {
+      actionConsistency: "concurrent_idempotent",
+      actionReceipts: [{ actionId: "action-1", clientSeq: 1, revision: 8, status: "applied" }],
+    }));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(h.session.getView().pending).toBe(false);
+    expect(h.calls).toEqual([{ operation: "sync", command: undefined, since: null }]);
+  });
+
+  it("recovers a lost rejected HTTP receipt from a full snapshot without replay", async () => {
     const h = harness(snapshot(7, { actionConsistency: "concurrent_idempotent" }));
     await h.fallback();
     const lostResponse = deferred<HttpTransportResult>();
@@ -237,21 +291,15 @@ describe("RoomSession lifecycle and action delivery", () => {
     expect(h.session.submit({ type: "game_action", payload: { cell: -1 } })).toBe(true);
     expect(h.session.getView().pendingActionIds).toEqual(new Set(["action-1"]));
 
-    // The server has already recorded the rejection, but the command response
-    // is lost. Its unchanged snapshotRevision makes the first reconciliation a
-    // 204; the session must then replay the same identity and consume the
-    // duplicate receipt.
+    // A normal 204 must not settle the action. Once the POST is lost,
+    // request a full journal even though the revision is unchanged.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(heartbeatSyncs).toBe(1);
+    expect(h.session.getView().pending).toBe(true);
     lostResponse.reject(new TypeError("response lost"));
     await vi.advanceTimersByTimeAsync(0);
-
-    expect(h.calls.filter((call) => call.operation === "sync").at(-1)).toMatchObject({
-      operation: "sync",
-      since: committed.snapshotRevision,
-    });
-    expect(heartbeatSyncs).toBe(1);
-    expect(h.calls.filter((call) => call.operation === "command")).toHaveLength(2);
-    expect(h.calls.filter((call) => call.operation === "command").at(-1)?.command)
-      .toMatchObject({ actionId: "action-1", clientSeq: 1 });
+    expect(h.calls.at(-1)).toMatchObject({ operation: "sync", since: null });
+    expect(commandAttempts).toBe(1);
     expect(h.session.getView()).toMatchObject({ pending: false, snapshot: committed });
     expect(h.session.getView().pendingActionIds).toEqual(new Set());
   });

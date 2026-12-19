@@ -114,3 +114,23 @@ describe("WebSocketTransport", () => {
     expect(transport.currentSocket()).toBeNull();
   });
 });
+
+it("bounds a silent ping without waiting past the room's reconnect grace", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  const onHeartbeatTimeout = vi.fn();
+  const onLatency = vi.fn();
+  const transport = new WebSocketTransport({
+    url: "wss://example.test/room", ensureSession: async () => undefined, onLatency, onHeartbeatTimeout,
+  });
+  await transport.connect();
+  const socket = transport.currentSocket() as unknown as FakeWebSocket;
+  socket.open();
+  vi.advanceTimersByTime(150);
+  socket.message("pong");
+  expect(onLatency).toHaveBeenCalledWith(150);
+  vi.advanceTimersByTime(42_850);
+  expect(onHeartbeatTimeout).toHaveBeenCalledTimes(1);
+  expect(transport.isOpen()).toBe(false);
+  expect(vi.getTimerCount()).toBe(0);
+});

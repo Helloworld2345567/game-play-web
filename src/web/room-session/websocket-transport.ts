@@ -8,6 +8,8 @@ export interface WebSocketTransportOptions {
   onMessage?: (data: unknown, socket: WebSocket) => void;
   onClose?: (socket: WebSocket) => void;
   onError?: (error: unknown, socket: WebSocket) => void;
+  onLatency?: (ms: number) => void;
+  onHeartbeatTimeout?: () => void;
   onHandshakeTimeout?: (socket: WebSocket) => void;
 }
 
@@ -28,6 +30,7 @@ export class WebSocketTransport {
   > & WebSocketTransportOptions;
   private socket: WebSocket | null = null;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private lastServerMessageAt = Date.now();
   private attempt = 0;
@@ -36,9 +39,9 @@ export class WebSocketTransport {
   constructor(options: WebSocketTransportOptions) {
     this.options = {
       ...options,
-      handshakeTimeoutMs: options.handshakeTimeoutMs ?? 4_000,
-      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 25_000,
-      staleAfterMs: options.staleAfterMs ?? 60_000,
+      handshakeTimeoutMs: options.handshakeTimeoutMs ?? 2_500,
+      heartbeatIntervalMs: options.heartbeatIntervalMs ?? 35_000,
+      staleAfterMs: options.staleAfterMs ?? 75_000,
     };
   }
 
@@ -57,6 +60,18 @@ export class WebSocketTransport {
       if (this.socket === socket) this.close("WebSocket handshake timeout");
     }, this.options.handshakeTimeoutMs);
 
+    let pingAt: number | null = null;
+    const ping = () => {
+      if (pingAt === null) pingAt = performance.now();
+      socket.send("ping");
+      if (this.options.onHeartbeatTimeout && this.pongTimer === null) {
+        this.pongTimer = setTimeout(() => {
+          if (this.socket !== socket) return;
+          this.options.onHeartbeatTimeout?.();
+          if (this.socket === socket) this.close("Heartbeat timeout");
+        }, 8_000);
+      }
+    };
     socket.addEventListener("open", () => {
       if (this.socket !== socket || this.disposed) return;
       this.clearConnectTimer();
@@ -74,7 +89,7 @@ export class WebSocketTransport {
           return;
         }
         try {
-          socket.send("ping");
+          ping();
         } catch {
           try {
             socket.close();
@@ -84,11 +99,20 @@ export class WebSocketTransport {
         }
       }, this.options.heartbeatIntervalMs);
       this.options.onOpen?.(socket);
+      if (this.options.onLatency) {
+        try { ping(); } catch { socket.close(); }
+      }
     });
 
     socket.addEventListener("message", (event) => {
       if (this.socket !== socket || this.disposed) return;
       this.lastServerMessageAt = Date.now();
+      if (event.data === "pong" && pingAt !== null) {
+        if (this.pongTimer !== null) clearTimeout(this.pongTimer);
+        this.pongTimer = null;
+        this.options.onLatency?.(performance.now() - pingAt);
+        pingAt = null;
+      }
       this.options.onMessage?.(event.data, socket);
     });
 
@@ -154,6 +178,8 @@ export class WebSocketTransport {
 
   private clearTimers(): void {
     this.clearConnectTimer();
+    if (this.pongTimer !== null) clearTimeout(this.pongTimer);
+    this.pongTimer = null;
     if (this.heartbeatTimer !== null) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
   }

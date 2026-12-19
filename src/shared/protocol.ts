@@ -97,6 +97,8 @@ export interface RoomSnapshot {
   actionConsistency?: ActionConsistency;
   /** Opaque transport projection revision, including presence changes. */
   snapshotRevision?: number;
+  /** Random key of a cached public projection, only on negotiated snapshots. */
+  viewId?: string;
   revision: number;
   round: number;
   selfSeat: string | null;

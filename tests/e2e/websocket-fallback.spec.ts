@@ -475,3 +475,91 @@ test("drains queued concurrent HTTP actions before promoting a recovery socket",
     await creatorContext.close();
   }
 });
+
+test("streams SSE updates with WebSocket blocked and reports anonymous diagnostics on mobile", async ({ browser }) => {
+  const room = await strictFallbackRoom(browser, async page => {
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.addLocatorHandler(page.getByRole("button", { name: "关闭昵称设置" }), button => button.click());
+    await blockWebSockets(page);
+  });
+  try {
+    const detail = room.creator.locator(".connection-detail");
+    await expect(detail).toContainText(/SSE · \d+ ms/u);
+    expect(await detail.evaluate(el => el.getBoundingClientRect().right)).toBeLessThanOrEqual(360);
+    await placeStone(room.creator, 7, 7);
+    await expect(room.invitee.getByRole("heading", { level: 1 })).toHaveText("轮到你");
+    await placeStone(room.invitee, 0, 0);
+    await expect(room.creator.locator(".board-last-move")).toContainText("白方落在第 1 列、第 1 行");
+    const report = await room.creator.evaluate(() => window.roomNetworkDiagnostics?.());
+    expect(report?.["sse.latency"]?.count).toBeGreaterThan(0);
+    expect(report?.["sse.action_delivery"]?.count).toBeGreaterThan(0);
+  } finally { await room.close(); }
+});
+
+test("a proxy buffering SSE falls through to a real long poll, then short polling if waits fail", async ({ browser }) => {
+  let rejectWait = false;
+  let waits = 0;
+  let shorts = 0;
+  const room = await strictFallbackRoom(browser, async page => {
+    await blockWebSockets(page);
+    await page.addInitScript(() => {
+      const original = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        if (!String(input).endsWith("/events")) return original(input, init);
+        // Headers arrive, the first event never does.
+        return Promise.resolve(new Response(new ReadableStream(), {
+          headers: { "Content-Type": "text/event-stream" },
+        }));
+      };
+    });
+    await page.route(/\/sync$/u, async route => {
+      if (route.request().postDataJSON().waitMs) {
+        waits++;
+        if (rejectWait) return route.abort("failed");
+      } else shorts++;
+      await route.continue();
+    });
+  });
+  try {
+    const detail = room.creator.locator(".connection-detail");
+    await expect(detail).toContainText("长轮询");
+    expect(waits).toBeGreaterThan(0);
+    await placeStone(room.creator, 7, 7);
+    await expect(room.invitee.getByRole("heading", { level: 1 })).toHaveText("轮到你");
+    await expect.poll(() => waits).toBeGreaterThan(1);
+    rejectWait = true;
+    await placeStone(room.invitee, 0, 0);
+    await expect(room.creator.locator(".board-last-move")).toContainText("白方落在第 1 列、第 1 行");
+    await expect(detail).toContainText("短轮询");
+    await expect.poll(() => shorts).toBeGreaterThan(1);
+    const report = await room.creator.evaluate(() => window.roomNetworkDiagnostics?.());
+    expect(report?.["sse.timeout"]?.count).toBe(1);
+    expect(report?.["long-poll.interruption"]?.count).toBe(1);
+  } finally { await room.close(); }
+});
+
+test("remembers repeated WebSocket failures, rejoins directly and promotes a caught-up probe", async ({ page }) => {
+  let attempts = 0;
+  let blocked = true;
+  await page.routeWebSocket(/\/websocket(?:\?.*)?$/u, socket => {
+    attempts++;
+    if (blocked) socket.close({ code: 1001 });
+    else socket.connectToServer();
+  });
+  try {
+    await page.goto("/");
+    await page.getByRole("button", { name: "创建五子棋房" }).click();
+    const detail = page.locator(".connection-detail");
+    await expect(detail).toContainText("SSE");
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect.poll(() => page.evaluate(() =>
+      JSON.parse(localStorage.getItem("ym0v0.transport.v1") ?? "{}").failures)).toBe(2);
+    await page.reload();
+    await expect(detail).toContainText("SSE");
+    expect(attempts).toBe(2);
+    blocked = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(detail).toContainText("WebSocket");
+    expect(await page.evaluate(() => localStorage.getItem("ym0v0.transport.v1"))).toBeNull();
+  } finally { await leaveRoomIfPresent(page); }
+});
