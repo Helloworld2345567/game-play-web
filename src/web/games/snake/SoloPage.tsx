@@ -1,3 +1,4 @@
+import { browserUUID } from "../../uuid";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   createGameSnake,
@@ -133,7 +134,7 @@ function secureRandom(): number {
 
 function newActiveGameSnake(): ActiveGameSnake {
   return {
-    id: crypto.randomUUID(),
+    id: browserUUID(),
     state: createGameSnake(secureRandom),
   };
 }

@@ -8,3 +8,8 @@ playwright-report/
 test-results/
 *.log
 
+rust-server/target/
+rust-server/generated/
+rust-server/data/
+standalone-dist/
+standalone-release/

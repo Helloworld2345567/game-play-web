@@ -4,6 +4,16 @@
 
 ## 架构边界
 
+同一套浏览器客户端可选择两个独立后端。线上 Cloudflare 路径保持原有 Worker 与 Durable Objects。自托管路径见[独立 Rust 服务](docs/RUST_SERVER.md)，部署时由 Rust 进程提供完整的静态页面与同源 API。下文涉及 DO、alarm、边缘限流和生产域名的细节只适用于 Cloudflare。
+
+### 独立服务
+
+- Rust 以房间为单位串行裁决，候选状态通过 SQLite 提交后才替换当前状态并唤醒订阅者。等待和发送都在房间锁外。慢读者跳过中间修订时以当前完整公开投影追平。
+- `rust-server/rules.ts` 将既有规则注册、建房、动作日志、投影及差分接口嵌入独立服务。修改共享规则后用 `npm run test:standalone` 重建规则包并验证。不要让 Rust 传输层解释各游戏私有棋盘。
+- Rust 中同一房间、访客和连接 ID 的多通道共用配额。全服默认 160 条，其他容量默认值与 Cloudflare 相同，可按实例配置。身份密钥与房间、成绩、进度持久化到单机数据目录。页面在线计数和短期 bootstrap 存在内存中。
+
+### Cloudflare 与共享前端
+
 - 一个 TypeScript 项目构建 Preact/Vite 页面和 Cloudflare Worker。Worker 提供静态资源、HTTP API 和 WebSocket 路由。
 - 每个房间对应一个 `GameRoom` Durable Object。它串行处理房间事件，负责席位、生命周期、动作、持久化、公开投影和广播；状态必须先持久化再广播。
 - `RoomDirectory` 负责全站房间容量和 Platform Presence。排行榜与推箱子进度使用独立的 SQLite-backed Durable Object，不占房间名额；房间动作不通过跨 DO 往返完成。
@@ -19,12 +29,12 @@
 
 ## 身份与房间生命周期
 
-- **Guest**：没有账号的匿名访问者。身份是 HMAC 签名的 `Secure; HttpOnly; SameSite=Lax` Cookie，成功会话请求会滚动续期最长 400 天。清除 Cookie、无痕窗口或更换设备会产生新的 Guest；页面脚本不能读取或伪造 Guest ID。
+- **Guest**：没有账号的匿名访问者。身份是 HMAC 签名的 `HttpOnly; SameSite=Lax` Cookie，HTTPS 入口附加 `Secure`，成功会话请求会滚动续期最长 400 天。清除 Cookie、无痕窗口或更换设备会产生新的 Guest；页面脚本不能读取或伪造 Guest ID。
 - **Browser Bootstrap**：无 Cookie 的并发标签页可通过 IndexedDB 中的短期随机租约共享一次会话建立；过期租约不能恢复旧身份。
 - **Seat**：Guest 在一个房间内的稳定席位。棋种阵营映射与 Seat 分开，复赛可换阵营但不换席位。**Spectator** 只读观战，不占玩家席位。
 - **Display Name**：同房间展示用昵称，不是凭据，也不要求唯一。
-- 全站最多 10 个未废弃房间。新房间先持有 60 秒 provisional lease；首个 WebSocket 或 HTTPS 同步成功后才计入 `activeRooms`，但临时租约仍占容量。目录释放任务失败时由 alarm 重试。
-- 一个房间最多 16 条连接（玩家、观众各最多 8 条），单个 Guest 在同房间最多 4 条。没有有效玩家连接时保留 60 秒恢复窗口；最后一个玩家显式 Leave 则立即废弃，观众不能保活。Leave 不等同于认输，也不释放席位；同一 Guest 的其他页面仍可在线。
+- 默认全站最多 10 个未废弃房间。新房间先持有 60 秒 provisional lease；首个 WebSocket 或 HTTPS 同步成功后才计入 `activeRooms`，但临时租约仍占容量。目录释放任务失败时由 alarm 重试。
+- 默认一个房间最多 16 条连接（玩家、观众各最多 8 条），单个 Guest 在同房间最多 4 条。没有有效玩家连接时保留 60 秒恢复窗口；最后一个玩家显式 Leave 则立即废弃，观众不能保活。Leave 不等同于认输，也不释放席位；同一 Guest 的其他页面仍可在线。
 - **Platform Presence** 是页面为 Guest 续期的 45 秒租约。多个页面各有 Presence，但统计按 Guest 去重；心跳/释放用单调序号防乱序，近期 tombstone 保留 5 分钟，每 Guest 最多 8 个活跃页面、64 条顺序记录。首页只公开在线 Guest 数和已激活房间数；释放丢失由到期清理兜底。
 
 ## 网络与一致性

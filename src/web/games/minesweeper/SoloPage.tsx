@@ -1,3 +1,4 @@
+import { browserUUID } from "../../uuid";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   applySoloAction,
@@ -130,7 +131,7 @@ export function presetFromSearch(search: string): MinefieldPresetId {
 }
 
 function newSoloGame(presetId: MinefieldPresetId): SoloGameState {
-  return createSoloGame(MINEFIELD_PRESETS[presetId], crypto.randomUUID());
+  return createSoloGame(MINEFIELD_PRESETS[presetId], browserUUID());
 }
 
 export function SoloPage({
@@ -236,7 +237,7 @@ export function SoloPage({
   const flagCount = game.progress.flags.filter(Boolean).length;
 
   const restart = (nextPresetId = presetId) => {
-    const seed = crypto.randomUUID();
+    const seed = browserUUID();
     previousTickAt.current = null;
     setClockStartedAt(null);
     setGame((current) =>

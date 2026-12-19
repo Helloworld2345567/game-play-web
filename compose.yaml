@@ -1,0 +1,24 @@
+services:
+  game:
+    build: .
+    image: ym-room-server:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${HOST_BIND:-127.0.0.1}:${PORT:-8080}:8080"
+    environment:
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:-}"
+      MAX_ROOMS: "${MAX_ROOMS:-10}"
+      MAX_CONNECTIONS: "${MAX_CONNECTIONS:-160}"
+      MAX_CONNECTIONS_PER_ROOM: "${MAX_CONNECTIONS_PER_ROOM:-16}"
+      MAX_PLAYER_CONNECTIONS: "${MAX_PLAYER_CONNECTIONS:-8}"
+      MAX_SPECTATOR_CONNECTIONS: "${MAX_SPECTATOR_CONNECTIONS:-8}"
+      MAX_CONNECTIONS_PER_GUEST: "${MAX_CONNECTIONS_PER_GUEST:-4}"
+    volumes:
+      - rooms:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  rooms:

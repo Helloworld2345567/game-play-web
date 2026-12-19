@@ -1,3 +1,4 @@
+import { browserUUID } from "../../uuid";
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
 import {
   createGame2048,
@@ -98,7 +99,7 @@ function secureRandom(): number {
 
 function newActiveGame2048(boardSize: Game2048BoardSize): ActiveGame2048 {
   return {
-    id: crypto.randomUUID(),
+    id: browserUUID(),
     state: createGame2048(boardSize, secureRandom),
   };
 }

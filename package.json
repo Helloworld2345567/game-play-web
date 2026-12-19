@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "npm run typecheck && vite build",
+    "build:standalone": "npm run typecheck && vite build --config vite.standalone.config.ts --mode rules && vite build --config vite.standalone.config.ts",
+    "test:standalone": "npm run build:standalone && cargo test --locked --manifest-path rust-server/Cargo.toml && playwright test -c playwright.standalone.config.ts",
+    "measure:rooms": "node scripts/measure-rooms.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --config vitest.config.ts",
     "test:worker": "vitest run --config vitest.worker.config.ts",

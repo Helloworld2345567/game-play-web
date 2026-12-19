@@ -1,6 +1,6 @@
 # ym0v0 棋局
 
-一个部署在 Cloudflare 上的轻量实时棋类平台。平台提供游客邀请房、服务端权威裁决、观战、短暂断线恢复，以及不创建房间的本地小游戏。
+一个可部署在 Cloudflare 或自托管 Rust 服务上的轻量实时棋类平台。平台提供游客邀请房、服务端权威裁决、观战、短暂断线恢复，以及不创建房间的本地小游戏。
 
 线上地址：<https://play.ym0v0.com>
 
@@ -10,17 +10,29 @@
 
 本地入口包括 4×4/5×5/6×6 2048、20×20 贪吃蛇、Microban 前 20 关推箱子、叠叠高和使用固定图片的九宫格拼图。除成绩或推箱子进度接口外，本地游戏的局面不上传到服务端；拼图只在当前浏览器保存个人最佳步数。
 
-平台约束如下：
+两种后端共用浏览器客户端、游戏规则和 v1 协议。
 
-- 一个 `GameRoom` Durable Object 保存一个房间，房间内事件串行处理，并在持久化后广播公开快照。
+- Cloudflare 每个房间使用一个 `GameRoom` Durable Object，独立 Rust 服务使用单实例 SQLite。两者都串行处理房间内事件，持久化后按观看者发布公开状态。
 - 建房、席位、观众、复赛、容量、身份和网络恢复遵循 [CONTEXT.md](CONTEXT.md) 中的契约。
 - WebSocket 是首选通道；受限网络自动改用同源 HTTPS 的 SSE、长轮询或自适应短轮询，动作独立 POST，后台探测恢复 WebSocket。房间显示当前方式和应用层延迟。增量同步、本地诊断与对比结果见[性能文档](docs/PERFORMANCE.md)。
-- 匿名身份使用签名 HttpOnly Cookie；游客可设置昵称，房间上限为 10 个，观众不占玩家席位。
+- 匿名身份使用签名 HttpOnly Cookie；游客可设置昵称，默认房间上限为 10 个，观众不占玩家席位。
 - 每个规则版本使用不可变 `ruleSetId`。隐藏信息只能通过按观看者生成的公开投影发送。
 
 推箱子关卡的作者许可、固定来源和核验记录见 [`docs/research/SOKOBAN_LEVELS.md`](docs/research/SOKOBAN_LEVELS.md)。
 
-## 本地开发
+## 独立 Rust 服务
+
+安装 Docker 和 Compose 后，在仓库根目录执行以下命令即可启动网页和后端。
+
+```sh
+docker compose up -d --build --wait
+```
+
+默认入口为 <http://127.0.0.1:8080>。给局域网玩家使用时，设置 `HOST_BIND` 为主机的局域网地址，使用该地址打开网页并分享邀请。可以设置 `MAX_ROOMS`、`MAX_CONNECTIONS` 以及每房、玩家、观众和单个访客的连接配额。运行时无需 Cloudflare 或 Node.js。
+
+`sh scripts/package-offline.sh` 会生成同架构的离线安装包，解压后运行 `sh start.sh`。详见[独立部署、容量与备份](docs/RUST_SERVER.md)和[联机测量](docs/PERFORMANCE.md#第三阶段独立服务联机实测)。
+
+## Cloudflare 本地开发
 
 需要 Node.js 24+。
 
@@ -50,7 +62,7 @@ npm run test:e2e
 npm run build
 ```
 
-## 部署
+## Cloudflare 部署
 
 `wrangler.jsonc` 是 Worker、静态资源、Durable Object、Custom Domain 和必需密钥的配置来源。推送 `main` 会触发 [Deploy production](.github/workflows/deploy.yml)，依次执行依赖审计、单元测试、Worker 集成测试、浏览器 E2E、生产构建和 Cloudflare 部署。
 

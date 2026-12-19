@@ -1,3 +1,4 @@
+import { browserUUID } from "../uuid";
 import { readHint, saveHint } from "./transport-policy";
 import { DELTA_VERSION } from "../../shared/room-sync";
 import { createRoomSession, type RoomErrorMessageResolver, type RoomSessionRuntime } from "./room-session";
@@ -70,7 +71,7 @@ function browserConnection(roomId: string): {
     // Some privacy modes disable sessionStorage; a page-local ID still works.
   }
 
-  const id = crypto.randomUUID();
+  const id = browserUUID();
   try {
     sessionStorage.setItem(storageKey, id);
   } catch {
@@ -122,7 +123,7 @@ export function createBrowserRoomSession(
     nextActionIdentity() {
       sequence = nextClientSequence(sequence);
       storeActionSequence(roomId, connection.id, sequence);
-      return { actionId: crypto.randomUUID(), clientSeq: sequence };
+      return { actionId: browserUUID(), clientSeq: sequence };
     },
     forgetConnection() {
       try {

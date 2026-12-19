@@ -1,3 +1,4 @@
+import { browserUUID } from "../uuid";
 import { fetchWithRetry } from "../api-request";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -95,7 +96,7 @@ function browserBootstrapId(): Promise<string | undefined> {
         ) {
           selectedId = existing.id;
         } else {
-          selectedId = crypto.randomUUID();
+          selectedId = browserUUID();
           store.put(
             {
               id: selectedId,

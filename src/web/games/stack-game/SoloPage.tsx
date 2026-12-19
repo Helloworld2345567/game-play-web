@@ -1,3 +1,4 @@
+import { browserUUID } from "../../uuid";
 import {
   ArrowLeft,
   Pause,
@@ -172,7 +173,7 @@ export function isNewGameStackPersonalBest(
 
 function newActiveStackGame(): ActiveStackGame {
   return {
-    id: crypto.randomUUID(),
+    id: browserUUID(),
     state: createStackGame(),
   };
 }

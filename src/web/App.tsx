@@ -1,3 +1,4 @@
+import { browserUUID } from "./uuid";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { normalizeDisplayName } from "../shared/display-name";
 import type {
@@ -93,7 +94,7 @@ function isPlatformStats(value: unknown): value is PlatformStats {
 }
 
 function usePlatformStats(displayName: string): PlatformStats | null {
-  const [presenceId] = useState(() => crypto.randomUUID());
+  const [presenceId] = useState(() => browserUUID());
   const presenceSequence = useRef(0);
   const [stats, setStats] = useState<PlatformStats | null>(null);
 
