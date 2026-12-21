@@ -58,7 +58,7 @@ sh scripts/package-offline.sh
 | `MAX_SPECTATOR_CONNECTIONS` | 8 | 每房观战连接 0–256 条，0 禁止观战 |
 | `MAX_CONNECTIONS_PER_GUEST` | 4 | 每房每位访客 1–256 条 |
 
-每个新连接必须同时满足各级上限。一个房间内同一访客使用同一个 `connectionId` 从 HTTP 恢复到 WS 只占一条。不同标签页各用独立 ID。连接数按房间协议计数，不含首页访问、静态资源请求或 TCP 套接字数。席位由棋种规则固定，例如五子棋 2 人、跳棋最多 4 人。请给需要的游戏预留足够的玩家连接。配置范围是参数校验范围，实际承载量还受内存、CPU、磁盘和玩家行为影响。
+每个新连接必须同时满足各级上限。一个房间内同一访客使用同一个 `connectionId` 从 HTTP 恢复到 WS 只占一条。不同标签页各用独立 ID。连接数按房间协议计数，不含首页访问、静态资源请求或 TCP 套接字数。席位由棋种规则固定，例如五子棋 2 人、跳棋和海岸飞驰最多 4 人。请给需要的游戏预留足够的玩家连接。配置范围是参数校验范围，实际承载量还受内存、CPU、磁盘和玩家行为影响。
 
 调整 `.env` 后用 `docker compose up -d --no-build --pull never --wait` 重建容器。调低容量时保留已有房间，阻止超过新上限的建房和连接。启动时按新配额重新接纳有效的 HTTP 租约。重启丢失的 WS 由浏览器重新连接。
 
@@ -82,7 +82,7 @@ cargo run --release --locked --manifest-path rust-server/Cargo.toml
 
 默认 `BIND_ADDR=127.0.0.1:8080`、`ASSET_DIR=standalone-dist`、`DATA_DIR=rust-server/data`。直接运行二进制可用 `SESSION_SECRET` 指定至少 32 字节密钥，默认自动生成并持久化。修改规则或共享协议后先重新运行独立构建，避免嵌入旧规则。
 
-Rust 通过 Axum 和 Tokio 实现网络、连接生命周期、配额和发布，通过 rusqlite 管理数据。七种联网游戏的规则、动作日志、公开投影和差分沿用同一套 TypeScript 源码。Vite 将 `rust-server/rules.ts` 编译为单个只读规则包，Rust 在编译时嵌入，并在工作线程内通过 QuickJS 调用。请求只提供 JSON 数据。服务没有提供上传代码或脚本执行接口。
+Rust 通过 Axum 和 Tokio 实现网络、连接生命周期、配额和发布，通过 rusqlite 管理数据。联网游戏的规则、动作日志、公开投影和差分沿用同一套 TypeScript 源码。Vite 将 `rust-server/rules.ts` 编译为单个只读规则包，Rust 在编译时嵌入，并在工作线程内通过 QuickJS 调用。请求只提供 JSON 数据。服务没有提供上传代码或脚本执行接口。
 
 ```sh
 npm run test:standalone

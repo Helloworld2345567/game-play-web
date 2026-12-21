@@ -1,0 +1,260 @@
+.race-page {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 100dvh;
+  color: #fff;
+  background: #0a0e22;
+  padding: clamp(16px, 3vw, 42px) 4vw;
+  gap: 24px;
+}
+.race-menu {
+  background:
+    linear-gradient(0deg, #060b20ec, transparent 22%, transparent 84%, #080d2244),
+    linear-gradient(90deg, #060b2077, transparent 58%),
+    url("./coast.webp") center center / cover #101632;
+}
+.race-nav,
+.race-nav > a,
+.race-nav > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.race-nav > a,
+.race-nav > button,
+.race-page .profile-trigger {
+  gap: 9px;
+  padding: 0 15px;
+  height: 42px;
+  border-radius: 9px;
+  border: 1px solid #ffffff44;
+  background: #0e102acc;
+  color: white;
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 750;
+  cursor: pointer;
+}
+.race-nav > a:hover,
+.race-nav > button:hover { border-color: #ffce45; }
+.race-nav svg { width: 18px; }
+.race-nav .profile-menu { z-index: 5; }
+.race-title {
+  width: max-content;
+  max-width: 100%;
+  margin-left: 4vw;
+  padding-bottom: 2vh;
+}
+.race-wordmark {
+  transform: skew(-12deg) rotate(-4deg);
+  width: max-content;
+  color: #fffbed;
+  margin-bottom: clamp(32px, 7vh, 86px);
+  font-size: clamp(64px, min(7.6vw, 13vh), 144px);
+  filter: drop-shadow(0 .05em #e73936) drop-shadow(0 .06em #0c0c28);
+}
+.race-wordmark div {
+  display: flex;
+  align-items: center;
+  gap: .52em;
+  margin: 0 0 .35em .5em;
+  font: 1000 .25em/1 Arial, sans-serif;
+  letter-spacing: .16em;
+}
+.race-wordmark i {
+  display: inline-block;
+  width: 2.6em;
+  height: .86em;
+  background: repeating-conic-gradient(#fff 0 25%, transparent 0 50%) 0 0 / .86em .86em;
+}
+.race-wordmark h1 {
+  margin: 0;
+  font: 1000 1em/1.18 "Noto Sans CJK SC", "Microsoft Yahei", sans-serif;
+  letter-spacing: .05em;
+  -webkit-text-stroke: .055em;
+}
+.race-wordmark span { color: #ffcc3f; }
+.race-choices {
+  margin-left: .8vw;
+  display: grid;
+  width: clamp(280px, 26vw, 440px);
+  max-width: 88vw;
+  gap: clamp(11px, 1.9vh, 20px);
+}
+.race-choices button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: .8em;
+  padding: .78em 1em;
+  color: #fff;
+  border: 1px solid #faf9ff66;
+  border-left: 5px solid #f6f3ff;
+  background: linear-gradient(90deg, #212444f5, #101530de);
+  border-radius: .3em;
+  font-size: clamp(18px, 1.5vw, 25px);
+  font-weight: 900;
+  letter-spacing: .055em;
+  cursor: pointer;
+  transform: skew(-10deg);
+  transition: transform .15s, border-color .15s;
+}
+.race-choices button:first-child {
+  color: #151227;
+  background: linear-gradient(110deg, #ffea76, #ffb52f);
+  border-color: #ffdc52;
+  border-left-color: white;
+  box-shadow: 0 4px #de5a21;
+}
+.race-choices button:hover,
+.race-choices button:focus-visible {
+  transform: skew(-10deg) translateX(9px);
+  border-color: #ffcf48;
+}
+.race-choices svg {
+  width: 1.16em;
+  height: 1.16em;
+  stroke-width: 2.5;
+}
+.race-choices svg:last-child { margin-left: auto; }
+.race-choices small {
+  font-size: .63em;
+  letter-spacing: .02em;
+  font-weight: 700;
+  opacity: .78;
+}
+.race-guide,
+.race-guide span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.race-guide {
+  min-height: 28px;
+  gap: 12px 24px;
+  font-size: 14px;
+  color: #f6f4ff;
+  flex-wrap: wrap;
+}
+.race-guide span:last-child {
+  margin-left: auto;
+  color: #e3e3f0;
+}
+.race-guide kbd {
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid #f5f5ff85;
+  border-bottom-width: 3px;
+  border-radius: 5px;
+  min-width: 29px;
+  height: 28px;
+  padding: 0 6px;
+  font: 700 14px system-ui;
+  background: #16152fcc;
+}
+.race-modal {
+  width: min(420px, 92vw);
+  border: 1px solid #ffffff4a;
+  border-top: 5px solid #ffce45;
+  border-radius: 14px;
+  background: #11152d;
+  color: white;
+  padding: 28px;
+  box-shadow: 0 22px 90px #02051588;
+}
+.race-modal::backdrop {
+  background: #050928aa;
+  backdrop-filter: blur(5px);
+}
+.race-modal h2 { margin: 0 0 24px; }
+.race-modal button {
+  color: inherit;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.race-close { position: absolute; right: 22px; top: 34px; }
+.race-modal fieldset { border: 0; padding: 0; margin: 0; }
+.race-modal legend,
+.race-modal form > label { font-size: .95rem; color: #cfcee5; }
+.race-modal fieldset div {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin: 12px 0;
+}
+.race-modal fieldset label { position: relative; }
+.race-modal input[type="radio"] {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.race-modal fieldset span,
+.race-modal input[name="code"] {
+  display: block;
+  font-weight: 700;
+  text-align: center;
+  color: white;
+  width: 100%;
+  padding: 14px;
+  background: #080b21;
+  border: 1px solid #4d526b;
+  border-radius: 8px;
+}
+.race-modal input:checked + span { border-color: #ffce45; color: #ffce45; background: #3e3026; }
+.race-modal input:focus-visible + span { outline: 2px solid white; }
+.race-modal input[name="code"] {
+  margin-top: 12px;
+  font-size: 16px;
+  text-align: left;
+}
+.race-modal p { font-size: .9rem; line-height: 1.7; color: #c1c3d9; margin: 10px 0 0; }
+.race-modal p[role="alert"] { color: #ffa796; }
+.race-modal button[type="submit"] {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 24px;
+  width: 100%;
+  padding: 13px;
+  color: #100f29;
+  background: #ffcf4b;
+  font-weight: 900;
+  border-radius: 8px;
+}
+.race-solo {
+  padding: 15px 3vw;
+  gap: 14px;
+  background: radial-gradient(ellipse at center, #302249, #090a1f);
+}
+.race-solo .race-track { max-width: min(1230px, calc((100dvh - 210px) * 16 / 9)); }
+.race-solo .race-guide { justify-content: center; }
+.race-solo .race-guide span:last-child { margin-left: 0; }
+@media (max-width: 850px), (max-aspect-ratio: 6/5) {
+  .race-menu {
+    background:
+      linear-gradient(0deg, #080c20 27%, #080c2000 57%, #080c2022 80%, #080c2077),
+      url("./coast.webp") 83% top / auto 69% no-repeat #080c20;
+  }
+  .race-title { width: 100%; margin: 0; padding: 0; flex: 1; display: flex; flex-direction: column; align-items: center; }
+  .race-wordmark { font-size: min(15vw, 9vh); margin: 0 0 auto; }
+  .race-choices { width: min(345px, 82vw); margin: 30vh 0 0; }
+  .race-guide { justify-content: center; font-size: 12px; gap: 12px; }
+  .race-guide span:last-child { margin: 0 auto; }
+  .race-guide kbd { font-size: 12px; min-width: 23px; height: 24px; padding: 0 4px; }
+}
+@media (max-height: 570px) and (orientation: landscape) {
+  .race-menu { background-position: center; background-size: cover; }
+  .race-title { display: block; margin: 0; }
+  .race-wordmark { margin: 0 0 22px; font-size: 9vh; }
+  .race-choices { margin: 0 0 0 12px; width: 260px; gap: 9px; }
+  .race-choices button { padding: 7px 14px; font-size: 16px; }
+  .race-guide { display: none; }
+  .race-menu { gap: 10px; padding-block: 10px; }
+  .race-solo .race-track { max-width: min(95vw, calc((100dvh - 170px) * 16 / 9)); }
+}

@@ -127,6 +127,15 @@ export const GAME_MANIFESTS = [
     ],
   },
   {
+    gameId: "racing",
+    title: "海岸飞驰",
+    description: "1–4 人赛车 · 单人挑战 / 邀请码联机",
+    creationPolicy: "enabled",
+    launchKind: "realtime-room",
+    ruleSetIds: ["racing.coast.2p.v1", "racing.coast.3p.v1", "racing.coast.4p.v1"],
+    creatableRuleSetIds: ["racing.coast.2p.v1", "racing.coast.3p.v1", "racing.coast.4p.v1"],
+  },
+  {
     gameId: "2048",
     title: "2048",
     description: "4×4 / 5×5 / 6×6 · 单人合并 · 独立最高分榜",

@@ -1,0 +1,85 @@
+.room-page[data-game="racing"] {
+  width: min(100%, 1120px);
+  padding-top: 10px;
+}
+[data-game="racing"] .game-layout {
+  display: flex;
+  flex-direction: column;
+  padding-block: 14px;
+}
+[data-game="racing"] .game-heading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+[data-game="racing"] .game-heading h1 {
+  font: 800 clamp(18px, 2.5vw, 23px)/1.3 system-ui;
+  letter-spacing: normal;
+}
+[data-game="racing"] .eyebrow {
+  margin: 0;
+  letter-spacing: .05em;
+}
+[data-game="racing"] .seat-strip {
+  grid-template-columns: repeat(auto-fit, minmax(min(24% - 8px, 160px), 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+[data-game="racing"] .seat-card { padding: 6px 12px; border-radius: 10px; }
+[data-game="racing"] .stone-swatch { border-radius: 5px; transform: skew(-12deg); width: 18px; height: 15px; }
+.race-swatch-0 { background: #ff453a; }
+.race-swatch-1 { background: #32bbff; }
+.race-swatch-2 { background: #ffd740; }
+.race-swatch-3 { background: #39ebae; }
+[data-game="racing"] .spectator-panel { order: 1; margin-top: 12px; }
+[data-game="racing"] .race-track { max-width: max(600px, calc((100dvh - 270px) * 16 / 9)); }
+.race-lobby {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 5%;
+  min-height: clamp(320px, 48vh, 580px);
+  color: white;
+  border-radius: 18px;
+  background: linear-gradient(90deg, #070b20ee, #070b2099 41%, transparent 86%),
+    url("./coast.webp") center 62% / cover #101632;
+}
+.race-lobby > strong {
+  font-size: clamp(28px, 4vw, 50px);
+  transform: skew(-10deg);
+  font-weight: 900;
+  text-shadow: 0 3px #14112c;
+}
+.race-lobby p { font-size: clamp(13px, 1.5vw, 17px); }
+.race-lobby small { color: #ebe8ff; margin-top: 12px; }
+.race-code { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.race-code button {
+  cursor: pointer;
+  color: #161326;
+  background: #ffce45;
+  border: none;
+  border-radius: 8px;
+  padding: 12px;
+  font-weight: 900;
+}
+.race-code code {
+  user-select: all;
+  padding: .56em;
+  background: #0c112beb;
+  border: 1px solid #b6bcda70;
+  border-radius: 8px;
+  font: 700 clamp(16px, 2vw, 21px) monospace;
+  letter-spacing: .06em;
+  font-variant-numeric: slashed-zero;
+}
+@media (max-width: 720px) {
+  [data-game="racing"] .seat-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .race-lobby {
+    background: linear-gradient(#070b2022, #070b20c9), url("./coast.webp") 70% center / cover;
+    text-shadow: 0 1px 4px black;
+  }
+  [data-game="racing"] .room-actions button { padding-inline: 14px; }
+}

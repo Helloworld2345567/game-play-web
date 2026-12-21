@@ -1,3 +1,4 @@
+import { openNewRoom, roomCreationError } from "./create-room";
 import { browserUUID } from "./uuid";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { normalizeDisplayName } from "../shared/display-name";
@@ -61,7 +62,6 @@ export {
 
 const ROOM_PATH = /^\/r\/([A-Za-z0-9_-]{16})\/?$/u;
 const LOCAL_GAME_PATH = /^\/([A-Za-z0-9_-]+)\/?$/u;
-const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{16}$/u;
 const DISPLAY_NAME_STORAGE_KEY = "ym0v0.display-name";
 const DISPLAY_NAME_CONFIRMED_STORAGE_KEY = "ym0v0.display-name-confirmed";
 let memoryDisplayName: string | null = null;
@@ -282,47 +282,10 @@ function LandingPage({
     setCreating(ruleSetId);
     setError(null);
     try {
-      await ensureBrowserSession(displayName);
-      const { response, data } = await requestJsonWithRetry<{
-        roomId?: string;
-        error?: string;
-      }>(
-        "/api/rooms",
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json",
-          },
-          body: JSON.stringify({
-            gameType,
-            ruleSetId,
-          }),
-        },
-        {
-          maxAttempts: 1,
-          attemptTimeoutMs: 30_000,
-          totalTimeoutMs: 30_000,
-          readErrorBody: true,
-        },
-      );
-      const body = data ?? {};
-      if (
-        !response.ok ||
-        typeof body.roomId !== "string" ||
-        !ROOM_ID_PATTERN.test(body.roomId)
-      ) {
-        throw new Error(body.error);
-      }
-      location.assign(`/r/${body.roomId}`);
+      await openNewRoom(displayName, gameType, ruleSetId);
     } catch (failure) {
       setCreating(null);
-      setError(
-        failure instanceof Error &&
-          failure.message === "room.capacity_reached"
-          ? "当前已有 10 个房间，请稍后再试。"
-          : "建房失败，请检查网络后重试。",
-      );
+      setError(roomCreationError(failure));
     }
   };
 
@@ -610,7 +573,7 @@ function RoomPage({
 
   const share = async () => {
     const shareData = {
-      title: `来和我下一局${gameName}`,
+      title: `来和我玩一局${gameName}`,
       text: `打开链接加入我的 ym0v0 ${gameName}房间`,
       url: location.href,
     };
@@ -659,7 +622,7 @@ function RoomPage({
   }
 
   return (
-    <main class="room-page">
+    <main class="room-page" data-game={snapshot?.gameType}>
       <nav class="topbar room-topbar">
         <Brand />
         <div class="connection-info">
@@ -782,10 +745,17 @@ function RoomPage({
             selfSeat={snapshot.selfSeat}
             disabled={!canPlace}
             pending={client.pending}
+            seats={snapshot.seats}
             pendingCells={pendingCells}
             onAction={(payload) => client.sendGameAction(payload)}
           />
-        ) : snapshot?.preparation ? null : (
+        ) : snapshot?.preparation ? null : adapter?.WaitingRoom ? (
+          <adapter.WaitingRoom
+            roomId={roomId}
+            occupied={seatOrder.filter(id => snapshot?.seats[id]?.occupied).length}
+            capacity={seatOrder.length}
+          />
+        ) : (
           <div class="board-placeholder" aria-label="等待玩家加入的空棋盘">
             <span>
               已加入 {seatOrder.filter((seatId) =>

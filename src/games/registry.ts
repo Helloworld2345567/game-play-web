@@ -1,6 +1,7 @@
 import type { GameRules } from "../core/game-rules";
 import { chaseRules } from "./chase/rules";
 import { chineseCheckersRoomRules } from "./chinese-checkers/rules";
+import { racingRoomRules } from "./racing/rules";
 import { gomokuRules } from "./gomoku/rules";
 import { minesweeperDuelRules } from "./minesweeper/duel-rules";
 import { minesweeperRaceRules } from "./minesweeper/race-rules";
@@ -18,6 +19,7 @@ interface ServerRuleRegistration {
 }
 
 const registrations: readonly ServerRuleRegistration[] = [
+  ...racingRoomRules.map(rules => ({ rules, creationPolicy: "enabled" as const })),
   { rules: gomokuRules, creationPolicy: "enabled" },
   { rules: xiangqiRules, creationPolicy: "enabled" },
   { rules: ticTacToeRules, creationPolicy: "enabled" },

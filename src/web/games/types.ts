@@ -4,7 +4,7 @@ import type {
   RuleOutcome,
   RulePosition,
 } from "../../core/game-rules";
-import type { GameActionCommand } from "../../shared/protocol";
+import type { GameActionCommand, RoomSeatView } from "../../shared/protocol";
 
 export type PlatformSeatId =
   | "seat-a"
@@ -33,6 +33,7 @@ export interface GameRendererProps {
   selfSeat: string | null;
   disabled: boolean;
   pending: boolean;
+  seats?: Record<string, RoomSeatView>;
   pendingCells?: ReadonlySet<string>;
   onAction(payload: JsonValue): void;
 }
@@ -48,6 +49,12 @@ export interface GameAdapter {
   readonly landingDescription: string;
   /** Roles/colours that players may claim before the first position exists. */
   readonly openingChoices?: readonly OpeningRoleChoice[];
+  /** Optional game-specific view before the last player joins. */
+  readonly WaitingRoom?: FunctionComponent<{
+    roomId: string;
+    occupied: number;
+    capacity: number;
+  }>;
   /** Kept as a component facade; the implementation is lazy. */
   readonly Renderer: FunctionComponent<GameRendererProps>;
   /** Exposed for hosts that want to preload or inspect the lazy renderer. */

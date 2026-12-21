@@ -25,6 +25,7 @@ describe("landing game catalog", () => {
       "chase",
       "minesweeper",
       "chinese-checkers",
+      "racing",
       "2048",
       "snake",
       "sokoban",
@@ -51,6 +52,7 @@ describe("landing game catalog", () => {
       "chase",
       "minesweeper",
       "chinese-checkers",
+      "racing",
       "2048",
       "snake",
       "sokoban",
@@ -111,7 +113,8 @@ describe("landing game catalog", () => {
           (adapter) =>
             adapter.gameType !== "minesweeper" &&
             adapter.gameType !== "chase" &&
-            adapter.gameType !== "chinese-checkers",
+            adapter.gameType !== "chinese-checkers" &&
+            adapter.gameType !== "racing",
         )
         .map((adapter) => ({
           id: adapter.gameType,
@@ -152,6 +155,7 @@ describe("landing game catalog", () => {
   });
 
   it("resolves only allowlisted local-game page routes", () => {
+    expect(localGameIdFromPath("/racing")).toBe("racing");
     expect(localGameIdFromPath("/2048")).toBe("2048");
     expect(localGameIdFromPath("/2048/")).toBe("2048");
     expect(localGameIdFromPath("/snake")).toBe("snake");

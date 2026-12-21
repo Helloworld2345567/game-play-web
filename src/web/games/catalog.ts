@@ -19,6 +19,7 @@ import {
   minesweeperRacePresentations,
   minesweeperRaceRenderers,
 } from "./minesweeper/presentation";
+import { racingPresentations, racingRenderers } from "./racing/presentation";
 import { ChasePicker } from "./chase/launch";
 import { chasePresentations, chaseRenderers } from "./chase/presentation";
 import { ChineseCheckersPicker } from "./chinese-checkers/launch";
@@ -114,6 +115,17 @@ export const clientGameRegistrations: readonly ClientGameRegistration[] = [
       description: "标准 121 孔 · 2 / 3 / 4 人联机对战",
       launch: { kind: "picker", gameType: "chinese-checkers" },
       picker: ChineseCheckersPicker,
+    },
+  },
+  {
+    gameId: "racing",
+    adapters: racingPresentations,
+    rendererLoaders: racingRenderers,
+    loadPage: () => import("./racing/RacingPage").then(({ RacingPage }) => RacingPage),
+    landing: {
+      ariaLabel: "海岸飞驰，1–4 人赛车",
+      description: "单人挑战 · 2–4 人邀请码联机",
+      launch: { kind: "navigate", href: "/racing" },
     },
   },
   {

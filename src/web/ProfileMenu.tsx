@@ -100,7 +100,7 @@ export function ProfileMenu({
         onClose={() => {
           setOpen(false);
           setError(null);
-          triggerRef.current?.focus();
+          triggerRef.current?.focus({ preventScroll: true });
         }}
       >
         <header class="dialog-heading">
